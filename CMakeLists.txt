@@ -364,8 +364,9 @@ if (NOT DEFINED BUILD_JAVA_VERSION)
 endif ()
 
 if (BUILD_AERON_ARCHIVE_API)
-    set(ARCHIVE_CODEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    set(ARCHIVE_C_CODEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/c")
+    # The generated C codecs are committed; see aeron-archive/src/main/c/CMakeLists.txt
+    set(ARCHIVE_CODEC_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/aeron-archive/src/main/c/sbe")
+    set(ARCHIVE_C_CODEC_TARGET_DIR "${ARCHIVE_CODEC_TARGET_DIR}/c")
     set(ARCHIVE_CODEC_SCHEMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/aeron-archive/src/main/resources/archive")
     set(ARCHIVE_CODEC_WORKING_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
