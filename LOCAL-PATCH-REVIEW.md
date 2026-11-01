@@ -204,3 +204,12 @@ Linux x86-64 GCC ASan Debug, 2026-10-19: `driver_context_config_test` 23/23,
 `aeron_test_loss_generators_test` passed. Negative control: removing the guard
 fails the new `shouldPreserveOwnedDebugStateWhenResettingTheSameSupplierPair`
 with an AddressSanitizer double-free report.
+
+## Native adaptations folded in (1.53.3-patch.5, 2026-11-01)
+
+The allocation-failure hygiene, input validation, failure-path cleanup, the
+dedicated-sender threading mode, the native failure tests and the committed
+archive SBE C codecs that the aeron-rust wrappers applied as a build-time
+overlay are now part of the tree (two commits over `1.53.3-patch.4`; 127
+files). The result is byte-identical to the overlay output
+([Native adaptations](docs/patches/09-rust-wrapper-native-adaptations.md)).
