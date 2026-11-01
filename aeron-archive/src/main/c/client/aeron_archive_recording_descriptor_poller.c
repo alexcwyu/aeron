@@ -41,6 +41,7 @@ int aeron_archive_recording_descriptor_poller_create(
     int64_t control_session_id,
     int fragment_limit)
 {
+    *poller = NULL;
     aeron_archive_recording_descriptor_poller_t *_poller = NULL;
 
     if (aeron_alloc((void **)&_poller, sizeof(aeron_archive_recording_descriptor_poller_t)) < 0)
@@ -61,6 +62,7 @@ int aeron_archive_recording_descriptor_poller_create(
         _poller) < 0)
     {
         AERON_APPEND_ERR("%s", "aeron_fragment_assembler_create\n");
+        aeron_archive_recording_descriptor_poller_close(_poller);
         return -1;
     }
 
@@ -217,11 +219,12 @@ aeron_controlled_fragment_handler_action_t aeron_archive_recording_descriptor_po
                         struct aeron_archive_client_controlResponse_string_view string_view =
                             aeron_archive_client_controlResponse_get_errorMessage_as_string_view(&control_response);
 
-                        aeron_archive_context_invoke_error_handler(
+                        /* DEV-702: the SBE error message is not NUL terminated, so its length bounds the report */
+                        aeron_archive_context_invoke_error_handler_n(
                             poller->ctx,
-                            poller->correlation_id,
+                            correlation_id,
                             (int32_t)aeron_archive_client_controlResponse_relevantId(&control_response),
-                            string_view.data);
+                            string_view.data, string_view.length);
                     }
                 }
             }

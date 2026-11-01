@@ -68,10 +68,16 @@ aeron_fprintf_handler_t aeron_get_fprintf_handler(void)
     return *aeron_get_fprintf_handler_impl();
 }
 
+/* DEV-717: modular elapsed time avoids signed overflow and ignores backwards custom epochs. */
+static bool aeron_client_driver_timeout_expired(int64_t now_ms, int64_t start_ms, uint64_t timeout_ms)
+{
+    const uint64_t elapsed_ms = (uint64_t)now_ms - (uint64_t)start_ms;
+    return elapsed_ms <= INT64_MAX && elapsed_ms > timeout_ms;
+}
+
 int aeron_client_connect_to_driver(aeron_mapped_file_t *cnc_mmap, aeron_context_t *context)
 {
-    long long start_ms = context->epoch_clock();
-    long long deadline_ms = start_ms + (long long)context->driver_timeout_ms;
+    const int64_t start_ms = context->epoch_clock();
     char filename[AERON_MAX_PATH];
     if (aeron_cnc_resolve_filename(context->aeron_dir, filename, sizeof(filename)) < 0)
     {
@@ -90,7 +96,7 @@ int aeron_client_connect_to_driver(aeron_mapped_file_t *cnc_mmap, aeron_context_
                 return -1;
 
             case AERON_CNC_LOAD_AWAIT_FILE:
-                if (context->epoch_clock() > deadline_ms)
+                if (aeron_client_driver_timeout_expired(context->epoch_clock(), start_ms, context->driver_timeout_ms))
                 {
                     AERON_SET_ERR(-AERON_CLIENT_ERROR_DRIVER_TIMEOUT, "CnC file not created: %s", filename);
                     return -1;
@@ -103,7 +109,7 @@ int aeron_client_connect_to_driver(aeron_mapped_file_t *cnc_mmap, aeron_context_
                 continue;
 
             case AERON_CNC_LOAD_AWAIT_VERSION:
-                if (context->epoch_clock() > deadline_ms)
+                if (aeron_client_driver_timeout_expired(context->epoch_clock(), start_ms, context->driver_timeout_ms))
                 {
                     AERON_SET_ERR(
                         -AERON_CLIENT_ERROR_CLIENT_TIMEOUT, "CnC file is created but not initialised: %s", filename);
@@ -134,7 +140,7 @@ int aeron_client_connect_to_driver(aeron_mapped_file_t *cnc_mmap, aeron_context_
 
         while (0 == aeron_mpsc_rb_consumer_heartbeat_time_value(&rb))
         {
-            if (context->epoch_clock() > deadline_ms)
+            if (aeron_client_driver_timeout_expired(context->epoch_clock(), start_ms, context->driver_timeout_ms))
             {
                 AERON_SET_ERR(
                     -AERON_CLIENT_ERROR_DRIVER_TIMEOUT,
@@ -148,9 +154,10 @@ int aeron_client_connect_to_driver(aeron_mapped_file_t *cnc_mmap, aeron_context_
         }
 
         long long now_ms = context->epoch_clock();
-        if (aeron_mpsc_rb_consumer_heartbeat_time_value(&rb) < (now_ms - (long long)context->driver_timeout_ms))
+        if (aeron_client_driver_timeout_expired(
+            now_ms, aeron_mpsc_rb_consumer_heartbeat_time_value(&rb), context->driver_timeout_ms))
         {
-            if (now_ms > deadline_ms)
+            if (aeron_client_driver_timeout_expired(now_ms, start_ms, context->driver_timeout_ms))
             {
                 AERON_SET_ERR(
                     -AERON_CLIENT_ERROR_DRIVER_TIMEOUT,

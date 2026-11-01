@@ -62,6 +62,8 @@ inline int aeron_int64_to_ptr_hash_map_init(
 
     if (aeron_alloc((void **)&map->values, (capacity * sizeof(void *))) < 0)
     {
+        aeron_free(map->keys);
+        map->keys = NULL;
         AERON_APPEND_ERR("%s", "");
         return -1;
     }
@@ -85,7 +87,6 @@ inline void aeron_int64_to_ptr_hash_map_delete(aeron_int64_to_ptr_hash_map_t *ma
 inline int aeron_int64_to_ptr_hash_map_rehash(aeron_int64_to_ptr_hash_map_t *map, size_t new_capacity)
 {
     size_t mask = new_capacity - 1;
-    map->resize_threshold = (size_t)((float)new_capacity * map->load_factor);
 
     int64_t *tmp_keys;
     void **tmp_values;
@@ -128,10 +129,12 @@ inline int aeron_int64_to_ptr_hash_map_rehash(aeron_int64_to_ptr_hash_map_t *map
     map->keys = tmp_keys;
     map->values = tmp_values;
     map->capacity = new_capacity;
+    map->resize_threshold = (size_t)((float)new_capacity * map->load_factor);
 
     return 0;
 }
 
+/* DEV-701: rehashes before inserting so a failed growth leaves the map unchanged */
 inline int aeron_int64_to_ptr_hash_map_put(aeron_int64_to_ptr_hash_map_t *map, const int64_t key, void *value)
 {
     if (NULL == value)
@@ -157,21 +160,24 @@ inline int aeron_int64_to_ptr_hash_map_put(aeron_int64_to_ptr_hash_map_t *map, c
 
     if (NULL == old_value)
     {
+        if (map->size + 1 > map->resize_threshold)
+        {
+            if (map->capacity > SIZE_MAX / 2 ||
+                aeron_int64_to_ptr_hash_map_rehash(map, map->capacity << 1) < 0)
+            {
+                return -1;
+            }
+            mask = map->capacity - 1;
+            index = aeron_int64_to_ptr_hash_map_hash_key(key, mask);
+            while (NULL != map->values[index])
+            {
+                index = (index + 1) & mask;
+            }
+        }
         ++map->size;
         map->keys[index] = key;
     }
-
     map->values[index] = value;
-
-    if (map->size > map->resize_threshold)
-    {
-        size_t new_capacity = map->capacity << 1;
-
-        if (aeron_int64_to_ptr_hash_map_rehash(map, new_capacity) < 0)
-        {
-            return -1;
-        }
-    }
 
     return 0;
 }

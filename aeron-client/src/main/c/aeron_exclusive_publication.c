@@ -57,7 +57,10 @@ static inline int32_t aeron_handle_end_of_log_condition(
     int32_t session_id,
     int32_t stream_id)
 {
-    if (term_offset < term_length)
+    /* DEV-029: Publish padding only where a complete ABI-aligned header fits. */
+    if (term_offset >= 0 && term_offset < term_length &&
+        term_length - term_offset >= AERON_DATA_HEADER_LENGTH &&
+        AERON_IS_ALIGNED((uintptr_t)(term_buffer->addr + term_offset), sizeof(int32_t)))
     {
         const int32_t padding_length = term_length - term_offset;
         aeron_data_header_t *header = (aeron_data_header_t *)(term_buffer->addr + term_offset);

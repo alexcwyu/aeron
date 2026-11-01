@@ -591,3 +591,34 @@ TEST_F(CheckForReResolutionTest, shouldReResolveExplicitEndpointAfterTimeout)
 
     EXPECT_EQ(1, drainAndCount());
 }
+
+// DEV-1041: upstream stamps only the first frame of a multi-frame datagram, every later frame is read at the wrong address
+TEST_F(NetworkPublicationTest, shouldApplySendTimestampToEveryFrameOfADatagram)
+{
+    aeron_network_publication_t *publication =
+        createPublication("aeron:udp?endpoint=localhost:23245|channel-snd-ts-offset=reserved");
+    ASSERT_NE(nullptr, publication) << aeron_errmsg();
+
+    const size_t frame_length = 64;
+    const size_t frame_count = 3;
+    AERON_DECL_ALIGNED(buffer_t datagram, 16) = {};
+    for (size_t i = 0; i < frame_count; i++)
+    {
+        auto *header = reinterpret_cast<aeron_data_header_t *>(datagram.data() + i * frame_length);
+        header->frame_header.frame_length = static_cast<int32_t>(frame_length);
+        header->frame_header.type = AERON_HDR_TYPE_DATA;
+        header->frame_header.flags = AERON_DATA_HEADER_UNFRAGMENTED;
+    }
+
+    struct iovec iov = {};
+    iov.iov_base = datagram.data();
+    iov.iov_len = frame_count * frame_length;
+    int64_t bytes_sent = 0;
+    ASSERT_EQ(0, aeron_send_channel_send(publication->endpoint, &iov, 1, &bytes_sent));
+
+    for (size_t i = 0; i < frame_count; i++)
+    {
+        auto *header = reinterpret_cast<aeron_data_header_t *>(datagram.data() + i * frame_length);
+        EXPECT_NE(0, header->reserved_value) << "frame " << i;
+    }
+}

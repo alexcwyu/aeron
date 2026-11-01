@@ -50,7 +50,7 @@ int aeron_archive_context_init(aeron_archive_context_t **ctx)
     if (aeron_default_path(_ctx->aeron_directory_name, sizeof(_ctx->aeron_directory_name)) < 0)
     {
         AERON_APPEND_ERR("%s", "Unable to resolve default aeron directory path");
-        return -1;
+        goto error;
     }
 
     _ctx->owns_aeron_client = false;
@@ -193,7 +193,7 @@ int aeron_archive_context_init(aeron_archive_context_t **ctx)
     return 0;
 
 error:
-    aeron_free(_ctx);
+    aeron_archive_context_close(_ctx);
     return -1;
 }
 
@@ -201,7 +201,7 @@ int aeron_archive_context_close(aeron_archive_context_t *ctx)
 {
     if (NULL != ctx)
     {
-        if (ctx->owns_aeron_client)
+        if (ctx->owns_aeron_client && NULL != ctx->aeron)
         {
             aeron_context_t *aeron_ctx = aeron_context(ctx->aeron);
 
@@ -239,27 +239,21 @@ int aeron_archive_context_duplicate(aeron_archive_context_t **dest_p, aeron_arch
     memcpy(_ctx, src, sizeof(aeron_archive_context_t));
 
     _ctx->control_request_channel = NULL;
-    if (aeron_archive_context_set_control_request_channel(_ctx, src->control_request_channel) < 0)
-    {
-        AERON_APPEND_ERR("%s", "");
-        return -1;
-    }
-
     _ctx->control_response_channel = NULL;
-    if(aeron_archive_context_set_control_response_channel(_ctx, src->control_response_channel) < 0)
-    {
-        AERON_APPEND_ERR("%s", "");
-        return -1;
-    }
-
     _ctx->recording_events_channel = NULL;
-    if (aeron_archive_context_set_recording_events_channel(_ctx, src->recording_events_channel) < 0)
+    _ctx->owns_idle_strategy = false;
+
+    if (aeron_archive_context_set_control_request_channel(_ctx, src->control_request_channel) < 0 ||
+        aeron_archive_context_set_control_response_channel(_ctx, src->control_response_channel) < 0 ||
+        aeron_archive_context_set_recording_events_channel(_ctx, src->recording_events_channel) < 0)
     {
         AERON_APPEND_ERR("%s", "");
+        aeron_free(_ctx->control_request_channel);
+        aeron_free(_ctx->control_response_channel);
+        aeron_free(_ctx->recording_events_channel);
+        aeron_free(_ctx);
         return -1;
     }
-
-    _ctx->owns_idle_strategy = false;
 
     *dest_p = _ctx;
 
@@ -311,6 +305,7 @@ error:
 
 int aeron_archive_context_conclude(aeron_archive_context_t *ctx)
 {
+    aeron_context_t *created_aeron_ctx = NULL;
     if (NULL == ctx->control_request_channel)
     {
         AERON_SET_ERR(EINVAL, "%s", "control request channel is required");
@@ -333,21 +328,20 @@ int aeron_archive_context_conclude(aeron_archive_context_t *ctx)
     {
         ctx->owns_aeron_client = true;
 
-        aeron_context_t *aeron_ctx;
-        if (aeron_context_init(&aeron_ctx) < 0 ||
-            aeron_context_set_dir(aeron_ctx, ctx->aeron_directory_name) < 0)
+        if (aeron_context_init(&created_aeron_ctx) < 0 ||
+            aeron_context_set_dir(created_aeron_ctx, ctx->aeron_directory_name) < 0)
         {
             AERON_APPEND_ERR("%s", "");
             goto error;
         }
 
-        if (aeron_context_set_client_name(aeron_ctx, "archive-client") < 0)
+        if (aeron_context_set_client_name(created_aeron_ctx, "archive-client") < 0)
         {
             AERON_APPEND_ERR("%s", "");
             goto error;
         }
 
-        if (aeron_init(&ctx->aeron, aeron_ctx) < 0 ||
+        if (aeron_init(&ctx->aeron, created_aeron_ctx) < 0 ||
             aeron_start(ctx->aeron) < 0)
         {
             AERON_APPEND_ERR("%s", "");
@@ -442,10 +436,25 @@ error_close_uri_builders:
     aeron_uri_string_builder_close(&request_channel);
     aeron_uri_string_builder_close(&response_channel);
 error:
-    if (ctx->owns_aeron_client && NULL != ctx->aeron)
+    /* DEV-702: a failed conclude closes an owned client and its context and keeps the original error */
+    if (ctx->owns_aeron_client)
     {
-        aeron_close(ctx->aeron);
-        ctx->aeron = NULL;
+        int saved_error = aeron_errcode();
+        char saved_message[4096];
+        snprintf(saved_message, sizeof(saved_message), "%s", aeron_errmsg());
+        if (NULL != ctx->aeron)
+        {
+            aeron_context_t *owned_context = aeron_context(ctx->aeron);
+            aeron_close(ctx->aeron);
+            ctx->aeron = NULL;
+            aeron_context_close(owned_context);
+        }
+        else if (NULL != created_aeron_ctx)
+        {
+            aeron_context_close(created_aeron_ctx);
+        }
+        ctx->owns_aeron_client = false;
+        AERON_SET_ERR(saved_error, "%s", saved_message);
     }
 
     return -1;
@@ -469,26 +478,34 @@ void aeron_archive_context_invoke_aeron_client(aeron_archive_context_t *ctx)
     }
 }
 
+void aeron_archive_context_invoke_error_handler_n(
+    aeron_archive_context_t *ctx, int64_t correlation_id, int32_t error_code,
+    const char *error_message, size_t error_message_length)
+{
+    int archive_error_code = aeron_archive_client_map_archive_to_client_error_code(error_code);
+    if (error_message_length > INT32_MAX || error_message_length > SIZE_MAX - 100)
+    {
+        ctx->error_handler(ctx->error_handler_clientd, archive_error_code, "archive error message too large");
+        return;
+    }
+    size_t formatted_message_length = error_message_length + 100;
+    char *formatted_error_message = NULL;
+    if (aeron_alloc((void **)&formatted_error_message, formatted_message_length) < 0)
+    {
+        ctx->error_handler(ctx->error_handler_clientd, archive_error_code, "unable to allocate archive error message");
+        return;
+    }
+    snprintf(formatted_error_message, formatted_message_length,
+        "response for correlationId=%" PRIi64 ", errorCode=%" PRIi32 ", error: %.*s",
+        correlation_id, archive_error_code, (int)error_message_length, error_message);
+    ctx->error_handler(ctx->error_handler_clientd, archive_error_code, formatted_error_message);
+    aeron_free(formatted_error_message);
+}
+
 void aeron_archive_context_invoke_error_handler(
     aeron_archive_context_t *ctx, int64_t correlation_id, int32_t error_code, const char *error_message)
 {
-    size_t formatted_message_length = strlen(error_message) + 100;
-    char *formatted_error_message;
-    aeron_alloc((void **)&formatted_error_message, formatted_message_length);
-
-    int archive_error_code = aeron_archive_client_map_archive_to_client_error_code(error_code);
-
-    snprintf(
-        formatted_error_message,
-        formatted_message_length,
-        "response for correlationId=%" PRIi64 ", errorCode=%" PRIi32 ", error: %s",
-        correlation_id,
-        archive_error_code,
-        error_message);
-
-    ctx->error_handler(ctx->error_handler_clientd, archive_error_code, formatted_error_message);
-
-    aeron_free(formatted_error_message);
+    aeron_archive_context_invoke_error_handler_n(ctx, correlation_id, error_code, error_message, strlen(error_message));
 }
 
 int aeron_archive_context_set_aeron(aeron_archive_context_t *ctx, aeron_t *aeron)
@@ -550,7 +567,7 @@ static int aeron_archive_context_set_channel(char **target_channel, size_t *targ
         }
         else if (channel_length > *target_channel_length)
         {
-            if (aeron_reallocf((void **)&temp, channel_length) < 0)
+            if (aeron_alloc((void **)&temp, channel_length) < 0)
             {
                 AERON_APPEND_ERR("%s", "unable to reallocate control_response_channel");
                 return -1;
@@ -559,6 +576,10 @@ static int aeron_archive_context_set_channel(char **target_channel, size_t *targ
 
         snprintf(temp, channel_length, "%s", channel);
 
+        if (temp != *target_channel)
+        {
+            aeron_free(*target_channel);
+        }
         *target_channel = temp;
         *target_channel_length = channel_length;
     }

@@ -78,10 +78,27 @@ inline bool aeron_array_to_ptr_hash_map_compare(
         memcmp(key->arr, key_arr, key_arr_len) == 0);
 }
 
+/* DEV-701: a load factor outside (0,1) is rejected */
 inline int aeron_array_to_ptr_hash_map_init(
     aeron_array_to_ptr_hash_map_t *map, size_t initial_capacity, float load_factor)
 {
+    map->keys = NULL;
+    map->values = NULL;
+    map->size = 0;
+    map->capacity = 0;
+    map->resize_threshold = 0;
+    if (initial_capacity > (size_t)(INT32_MAX / 2 + 1) || !(load_factor > 0.0f && load_factor < 1.0f))
+    {
+        AERON_SET_ERR(EINVAL, "%s", "invalid array map capacity or load factor");
+        return -1;
+    }
     size_t capacity = (size_t)aeron_find_next_power_of_two((int32_t)initial_capacity);
+    if (0 == capacity || capacity > SIZE_MAX / sizeof(aeron_array_to_ptr_hash_map_key_t) ||
+        capacity > SIZE_MAX / sizeof(void *))
+    {
+        AERON_SET_ERR(ENOMEM, "%s", "array map capacity too large");
+        return -1;
+    }
 
     map->load_factor = load_factor;
     map->resize_threshold = (size_t)(load_factor * (float)capacity);
@@ -99,6 +116,8 @@ inline int aeron_array_to_ptr_hash_map_init(
     if (aeron_alloc((void **)&map->values, (capacity * sizeof(void *))) < 0)
     {
         AERON_APPEND_ERR("%s", "Unable to allocate values");
+        aeron_free(map->keys);
+        map->keys = NULL;
         return -1;
     }
 
@@ -120,8 +139,14 @@ inline void aeron_array_to_ptr_hash_map_delete(aeron_array_to_ptr_hash_map_t *ma
 
 inline int aeron_array_to_ptr_hash_map_rehash(aeron_array_to_ptr_hash_map_t *map, size_t new_capacity)
 {
+    if (!AERON_IS_POWER_OF_TWO(new_capacity) || new_capacity <= map->size ||
+        new_capacity > SIZE_MAX / sizeof(aeron_array_to_ptr_hash_map_key_t) ||
+        new_capacity > SIZE_MAX / sizeof(void *))
+    {
+        AERON_SET_ERR(ENOMEM, "%s", "array map capacity too large");
+        return -1;
+    }
     size_t mask = new_capacity - 1;
-    map->resize_threshold = (size_t)((float)new_capacity * map->load_factor);
 
     aeron_array_to_ptr_hash_map_key_t *tmp_keys;
     void **tmp_values;
@@ -166,10 +191,12 @@ inline int aeron_array_to_ptr_hash_map_rehash(aeron_array_to_ptr_hash_map_t *map
     map->keys = tmp_keys;
     map->values = tmp_values;
     map->capacity = new_capacity;
+    map->resize_threshold = (size_t)((float)new_capacity * map->load_factor);
 
     return 0;
 }
 
+/* DEV-701: rehashes before inserting so a failed growth leaves the map unchanged */
 inline int aeron_array_to_ptr_hash_map_put(
     aeron_array_to_ptr_hash_map_t *map, const uint8_t *key, size_t key_len, void *value)
 {
@@ -197,6 +224,24 @@ inline int aeron_array_to_ptr_hash_map_put(
 
     if (NULL == old_value)
     {
+        if (map->size + 1 > map->resize_threshold)
+        {
+            if (map->capacity > SIZE_MAX / 2)
+            {
+                AERON_SET_ERR(ENOMEM, "%s", "array map capacity too large");
+                return -1;
+            }
+            if (aeron_array_to_ptr_hash_map_rehash(map, map->capacity << 1) < 0)
+            {
+                return -1;
+            }
+            mask = map->capacity - 1;
+            index = aeron_array_to_ptr_hash_map_hash_key(hash_code, mask);
+            while (NULL != map->values[index])
+            {
+                index = (index + 1) & mask;
+            }
+        }
         ++map->size;
         map->keys[index].hash_code = hash_code;
         map->keys[index].arr_length = key_len;
@@ -204,16 +249,6 @@ inline int aeron_array_to_ptr_hash_map_put(
 
     map->keys[index].arr = key;
     map->values[index] = value;
-
-    if (map->size > map->resize_threshold)
-    {
-        size_t new_capacity = map->capacity << 1;
-
-        if (aeron_array_to_ptr_hash_map_rehash(map, new_capacity) < 0)
-        {
-            return -1;
-        }
-    }
 
     return 0;
 }

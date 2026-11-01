@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include "reports/aeron_loss_reporter.h"
 #include "util/aeron_fileutil.h"
@@ -111,13 +112,14 @@ int aeron_loss_reporter_resolve_filename(const char *directory, char *filename_b
     return aeron_file_resolve(directory, AERON_LOSS_REPORT_FILE, filename_buffer, filename_buffer_length);
 }
 
+/* DEV-701: the record stride includes channel padding and every read is bounds-checked */
 size_t aeron_loss_reporter_read(
     const uint8_t *buffer, size_t capacity, aeron_loss_reporter_read_entry_func_t entry_func, void *clientd)
 {
     size_t records_read = 0;
     size_t offset = 0;
 
-    while (offset < capacity)
+    while (capacity - offset >= sizeof(aeron_loss_reporter_entry_t) + 2 * sizeof(int32_t))
     {
         const uint8_t *ptr = buffer + offset;
         aeron_loss_reporter_entry_t *entry = (aeron_loss_reporter_entry_t *)ptr;
@@ -129,17 +131,33 @@ size_t aeron_loss_reporter_read(
             break;
         }
 
+
+        size_t cursor = sizeof(aeron_loss_reporter_entry_t);
+        int32_t channel_length;
+        memcpy(&channel_length, ptr + cursor, sizeof(channel_length));
+        cursor += sizeof(int32_t);
+        if (channel_length < 0 || (size_t)channel_length > capacity - offset - cursor)
+        {
+            break;
+        }
+        const char *channel = (const char *)(ptr + cursor);
+        size_t padded_channel_length = AERON_ALIGN((size_t)channel_length, sizeof(int32_t));
+        if (padded_channel_length > capacity - offset - cursor ||
+            capacity - offset - cursor - padded_channel_length < sizeof(int32_t))
+        {
+            break;
+        }
+        cursor += padded_channel_length;
+        int32_t source_length;
+        memcpy(&source_length, ptr + cursor, sizeof(source_length));
+        cursor += sizeof(int32_t);
+        if (source_length < 0 || (size_t)source_length > capacity - offset - cursor)
+        {
+            break;
+        }
+        const char *source = (const char *)(ptr + cursor);
+        cursor += (size_t)source_length;
         ++records_read;
-
-        ptr += sizeof(aeron_loss_reporter_entry_t);
-        int32_t channel_length = *(int32_t *)ptr;
-        ptr += sizeof(int32_t);
-        const char *channel = (const char *)ptr;
-
-        ptr += AERON_ALIGN(channel_length, sizeof(int32_t));
-        int32_t source_length = *(int32_t *)ptr;
-        ptr += sizeof(int32_t);
-        const char *source = (const char *)ptr;
 
         int64_t total_bytes_lost;
         AERON_GET_ACQUIRE(total_bytes_lost, entry->total_bytes_lost);
@@ -160,9 +178,12 @@ size_t aeron_loss_reporter_read(
             source,
             source_length);
 
-        const size_t record_length =
-            sizeof(aeron_loss_reporter_entry_t) + (2 * sizeof(int32_t)) + channel_length + source_length;
-        offset += AERON_ALIGN(record_length, AERON_LOSS_REPORTER_ENTRY_ALIGNMENT);
+        size_t record_length = AERON_ALIGN(cursor, AERON_LOSS_REPORTER_ENTRY_ALIGNMENT);
+        if (record_length > capacity - offset)
+        {
+            break;
+        }
+        offset += record_length;
     }
 
     return records_read;

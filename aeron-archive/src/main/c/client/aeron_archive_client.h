@@ -52,6 +52,8 @@ int aeron_archive_create(
 
 void aeron_archive_idle(aeron_archive_t *aeron_archive);
 
+int aeron_archive_channel_with_session_id(char *out, size_t out_len, const char *in, int32_t session_id);
+
 aeron_archive_control_response_poller_t *aeron_archive_control_response_poller(aeron_archive_t *aeron_archive);
 
 aeron_archive_proxy_t *aeron_archive_proxy(aeron_archive_t *aeron_archive);

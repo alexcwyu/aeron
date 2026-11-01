@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <errno.h>
 #include "util/aeron_error.h"
 #include "concurrent/aeron_counters_manager.h"
 
@@ -33,7 +34,7 @@ typedef bool (*key_matcher_func_t)(struct aeron_archive_recording_pos_key_defn *
 
 static int32_t find_counter_id(aeron_counters_reader_t *counters_reader, key_matcher_func_t matcher, void *clientd)
 {
-    for (int32_t i = 0, size = aeron_counters_reader_max_counter_id(counters_reader); i < size; i++)
+    for (int32_t i = 0, size = aeron_counters_reader_max_counter_id(counters_reader); i <= size; i++)
     {
         int32_t counter_state;
 
@@ -138,20 +139,22 @@ int aeron_archive_recording_pos_get_source_identity(aeron_counters_reader_t *cou
         return -1;
     }
 
-    int32_t len = 0;
-
-    if (AERON_COUNTER_RECORD_ALLOCATED == state &&
-        AERON_ARCHIVE_RECORDING_POSITION_TYPE_ID == type_id)
+    size_t len = 0;
+    if (AERON_COUNTER_RECORD_ALLOCATED == state && AERON_ARCHIVE_RECORDING_POSITION_TYPE_ID == type_id)
     {
-        len = (int32_t)*len_p;
-
-        // use the shorter of the two
-        len = key->source_identity_length < len ? key->source_identity_length : len;
-
-        // the source_identity string comes right after the key definition
-        memcpy((void *)dst,((uint8_t *)key + sizeof(struct aeron_archive_recording_pos_key_defn)),len);
+        uint8_t copy[AERON_COUNTER_MAX_KEY_LENGTH];
+        memcpy(copy, key, sizeof(copy));
+        struct aeron_archive_recording_pos_key_defn snapshot;
+        memcpy(&snapshot, copy, sizeof(snapshot));
+        int32_t source_length = snapshot.source_identity_length;
+        if (source_length < 0 || (size_t)source_length > sizeof(copy) - sizeof(snapshot))
+        {
+            AERON_SET_ERR(EINVAL, "%s", "invalid recording source identity length");
+            return -1;
+        }
+        len = (size_t)source_length < *len_p ? (size_t)source_length : *len_p;
+        memcpy((void *)dst, copy + sizeof(snapshot), len);
     }
-
     *len_p = len;
 
     return 0;

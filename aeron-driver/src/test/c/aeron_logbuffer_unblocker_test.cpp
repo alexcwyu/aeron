@@ -175,7 +175,7 @@ public:
         for (int i = 1; i < AERON_LOGBUFFER_PARTITION_COUNT; i++)
         {
             const int64_t expected_term_id = (TERM_ID + i) - AERON_LOGBUFFER_PARTITION_COUNT;
-            m_log_meta_data->term_tail_counters[i] = expected_term_id << 32;
+            m_log_meta_data->term_tail_counters[i] = expected_term_id * (INT64_C(1) << 32);
         }
     }
 

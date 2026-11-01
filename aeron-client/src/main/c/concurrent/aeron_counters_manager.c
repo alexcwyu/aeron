@@ -116,7 +116,11 @@ int32_t aeron_counters_manager_allocate(
 
     size_t length = (size_t)fmin((double)sizeof(metadata->label), (double)label_length);
 
-    memcpy(metadata->label, label, length);
+    // DEV-698: zero-length null labels are valid counter inputs; do not pass null to memcpy.
+    if (length > 0)
+    {
+        memcpy(metadata->label, label, length);
+    }
     metadata->label_length = (int32_t)length;
     AERON_SET_RELEASE(metadata->state, AERON_COUNTER_RECORD_ALLOCATED);
 

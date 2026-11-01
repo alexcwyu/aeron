@@ -18,7 +18,11 @@
 #define AERON_ALLOC_H
 
 #include <stddef.h>
+#include <stdint.h>
 
+#if defined(AERON_TEST_ALLOC_FAILURES)
+void aeron_alloc_fail_after(int64_t count);
+#endif
 int aeron_alloc(void **ptr, size_t size);
 int aeron_alloc_aligned(void **ptr, size_t *offset, size_t size, size_t alignment);
 int aeron_reallocf(void **ptr, size_t size);

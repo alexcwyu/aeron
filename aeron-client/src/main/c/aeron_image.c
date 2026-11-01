@@ -52,6 +52,7 @@ _Static_assert(
     offsetof(aeron_header_values_frame_t, reserved_value) == offsetof(aeron_data_header_t, reserved_value),
     "offsetof(aeron_header_values_frame_t, reserved_value) == offsetof(aeron_data_header_t, reserved_value)");
 
+/* DEV-701: every failure path releases what was acquired */
 int aeron_image_create(
     aeron_image_t **image,
     aeron_subscription_t *subscription,
@@ -64,13 +65,14 @@ int aeron_image_create(
     const char *source_identity,
     size_t source_identity_length)
 {
-    aeron_image_t *_image;
+    aeron_image_t *_image = NULL;
 
     *image = NULL;
     if (aeron_alloc((void **)&_image, sizeof(aeron_image_t)) < 0 ||
         aeron_alloc((void **)&_image->source_identity, source_identity_length + 1) < 0)
     {
         AERON_APPEND_ERR("%s", "Failed to allocate aeron_image and source_identity");
+        aeron_free(_image);
         return -1;
     }
 
@@ -743,8 +745,16 @@ bool aeron_image_is_closed(aeron_image_t *image)
 
 int aeron_image_reject(aeron_image_t *image, const char *reason)
 {
-    return aeron_subscription_reject_image(
-        image->subscription,
+    /* DEV-718: use the acquire-loaded close flag; the conductor's mutable parent pointer is not synchronized. */
+    if (aeron_image_is_closed(image))
+    {
+        AERON_SET_ERR(EINVAL, "%s", "image is closed");
+        return -1;
+    }
+
+    /* DEV-729: the retained image pins its conductor, while a concurrently closed parent can already be freed. */
+    return aeron_client_conductor_reject_image(
+        image->conductor,
         image->key.correlation_id,
         aeron_image_position(image),
         reason);

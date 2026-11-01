@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <inttypes.h>
 
@@ -105,6 +106,7 @@ int aeron_archive_replay_merge_init(
     long long epoch_clock,
     int64_t merge_progress_timeout_ms)
 {
+    *replay_merge = NULL;
     {
         aeron_subscription_constants_t constants;
         aeron_subscription_constants(subscription, &constants);
@@ -139,55 +141,47 @@ int aeron_archive_replay_merge_init(
     _replay_merge->archive_proxy = aeron_archive_proxy(aeron_archive);
     _replay_merge->control_session_id = aeron_archive_control_session_id(aeron_archive);
 
-    aeron_uri_string_builder_init_on_string(&_replay_merge->replay_channel_builder, replay_channel);
-    aeron_uri_string_builder_put(&_replay_merge->replay_channel_builder, AERON_URI_LINGER_TIMEOUT_KEY, "0");
-    aeron_uri_string_builder_put(&_replay_merge->replay_channel_builder, AERON_URI_EOS_KEY, "false");
-
-    size_t replay_endpoint_len;
+    _replay_merge->replay_channel_builder.closed = true;
+    aeron_uri_string_builder_t builder = { 0 };
+    builder.closed = true;
+    if (aeron_uri_string_builder_init_on_string(&_replay_merge->replay_channel_builder, replay_channel) < 0 ||
+        aeron_uri_string_builder_put(&_replay_merge->replay_channel_builder, AERON_URI_LINGER_TIMEOUT_KEY, "0") < 0 ||
+        aeron_uri_string_builder_put(&_replay_merge->replay_channel_builder, AERON_URI_EOS_KEY, "false") < 0 ||
+        aeron_uri_string_builder_init_on_string(&builder, replay_destination) < 0)
     {
-        aeron_uri_string_builder_t builder;
-
-        aeron_uri_string_builder_init_on_string(&builder, replay_destination);
-
-        const char *replay_endpoint = aeron_uri_string_builder_get(&builder, AERON_UDP_CHANNEL_ENDPOINT_KEY);
-        replay_endpoint_len = strlen(replay_endpoint);
-        _replay_merge->replay_endpoint_malloced_len = replay_endpoint_len + 25; // +25 for terminator and possible resolved ip/port
-
-        aeron_alloc((void **)&_replay_merge->replay_endpoint, _replay_merge->replay_endpoint_malloced_len);
-
-        snprintf(
-            _replay_merge->replay_endpoint,
-            _replay_merge->replay_endpoint_malloced_len,
-            "%s",
-            replay_endpoint);
-
-        aeron_uri_string_builder_close(&builder);
+        goto error;
     }
-
+    const char *endpoint = aeron_uri_string_builder_get(&builder, AERON_UDP_CHANNEL_ENDPOINT_KEY);
+    if (NULL == endpoint || strlen(endpoint) < 2)
     {
-        if (strncmp(":0", &_replay_merge->replay_endpoint[replay_endpoint_len - 2], 2) == 0)
-        {
-            _replay_merge->state = RESOLVE_REPLAY_PORT;
-        }
-        else
-        {
-            aeron_uri_string_builder_put(
-                &_replay_merge->replay_channel_builder,
-                AERON_UDP_CHANNEL_ENDPOINT_KEY,
-                _replay_merge->replay_endpoint);
-            _replay_merge->state = GET_RECORDING_POSITION;
-        }
+        AERON_SET_ERR(EINVAL, "%s", "replay destination requires an endpoint");
+        goto error;
     }
-
-    size_t replay_destination_len = strlen(replay_destination);
-    aeron_alloc((void **)&_replay_merge->replay_destination, replay_destination_len + 1);
-    memcpy(_replay_merge->replay_destination, replay_destination, replay_destination_len);
-    _replay_merge->replay_destination[replay_destination_len] = '\0';
-
-    size_t live_destination_len = strlen(live_destination);
-    aeron_alloc((void **)&_replay_merge->live_destination, live_destination_len + 1);
-    memcpy(_replay_merge->live_destination, live_destination, live_destination_len);
-    _replay_merge->live_destination[live_destination_len] = '\0';
+    size_t endpoint_length = strlen(endpoint);
+    _replay_merge->replay_endpoint_malloced_len = endpoint_length + 25;
+    if (aeron_alloc((void **)&_replay_merge->replay_endpoint, _replay_merge->replay_endpoint_malloced_len) < 0 ||
+        aeron_alloc((void **)&_replay_merge->replay_destination, strlen(replay_destination) + 1) < 0 ||
+        aeron_alloc((void **)&_replay_merge->live_destination, strlen(live_destination) + 1) < 0)
+    {
+        goto error;
+    }
+    memcpy(_replay_merge->replay_endpoint, endpoint, endpoint_length + 1);
+    memcpy(_replay_merge->replay_destination, replay_destination, strlen(replay_destination) + 1);
+    memcpy(_replay_merge->live_destination, live_destination, strlen(live_destination) + 1);
+    if (strcmp(endpoint + endpoint_length - 2, ":0") == 0)
+    {
+        _replay_merge->state = RESOLVE_REPLAY_PORT;
+    }
+    else
+    {
+        if (aeron_uri_string_builder_put(&_replay_merge->replay_channel_builder,
+            AERON_UDP_CHANNEL_ENDPOINT_KEY, endpoint) < 0)
+        {
+            goto error;
+        }
+        _replay_merge->state = GET_RECORDING_POSITION;
+    }
+    aeron_uri_string_builder_close(&builder);
 
     _replay_merge->recording_id = recording_id;
     _replay_merge->start_position = start_position;
@@ -200,14 +194,7 @@ int aeron_archive_replay_merge_init(
         _replay_merge->subscription,
         _replay_merge->replay_destination) < 0)
     {
-        aeron_uri_string_builder_close(&_replay_merge->replay_channel_builder);
-        aeron_free(_replay_merge->replay_destination);
-        aeron_free(_replay_merge->live_destination);
-        aeron_free(_replay_merge->replay_endpoint);
-        aeron_free(_replay_merge);
-
-        AERON_APPEND_ERR("%s", "");
-        return -1;
+        goto error;
     }
 
     _replay_merge->time_of_last_progress_ms = epoch_clock;
@@ -226,16 +213,29 @@ int aeron_archive_replay_merge_init(
     *replay_merge = _replay_merge;
 
     return 0;
+
+error:
+    aeron_uri_string_builder_close(&builder);
+    aeron_uri_string_builder_close(&_replay_merge->replay_channel_builder);
+    aeron_free(_replay_merge->replay_destination);
+    aeron_free(_replay_merge->live_destination);
+    aeron_free(_replay_merge->replay_endpoint);
+    aeron_free(_replay_merge);
+    return -1;
 }
 
+/* DEV-702: a failing close still stops the replay and releases the image */
 int aeron_archive_replay_merge_close(aeron_archive_replay_merge_t *replay_merge)
 {
+    int result = 0;
+    int saved_error = 0;
+    char saved_message[4096] = { 0 };
     if (!aeron_is_closed(replay_merge->aeron))
     {
         if (aeron_archive_replay_merge_handle_async_destination(replay_merge) < 0)
         {
             AERON_APPEND_ERR("%s", "");
-            return -1;
+            goto error;
         }
 
         while (NULL != replay_merge->async_destination)
@@ -247,7 +247,7 @@ int aeron_archive_replay_merge_close(aeron_archive_replay_merge_t *replay_merge)
             if (aeron_archive_replay_merge_handle_async_destination(replay_merge) < 0)
             {
                 AERON_APPEND_ERR("%s", "");
-                return -1;
+                goto error;
             }
         }
 
@@ -260,13 +260,13 @@ int aeron_archive_replay_merge_close(aeron_archive_replay_merge_t *replay_merge)
                 replay_merge->replay_destination) < 0)
             {
                 AERON_APPEND_ERR("%s", "");
-                return -1;
+                goto error;
             }
 
             if (aeron_archive_replay_merge_handle_async_destination(replay_merge) < 0)
             {
                 AERON_APPEND_ERR("%s", "");
-                return -1;
+                goto error;
             }
 
             while (NULL != replay_merge->async_destination)
@@ -278,7 +278,7 @@ int aeron_archive_replay_merge_close(aeron_archive_replay_merge_t *replay_merge)
                 if (aeron_archive_replay_merge_handle_async_destination(replay_merge) < 0)
                 {
                     AERON_APPEND_ERR("%s", "");
-                    return -1;
+                    goto error;
                 }
             }
         }
@@ -289,13 +289,29 @@ int aeron_archive_replay_merge_close(aeron_archive_replay_merge_t *replay_merge)
         }
     }
 
+    goto cleanup;
+error:
+    result = -1;
+    saved_error = aeron_errcode();
+    snprintf(saved_message, sizeof(saved_message), "%s", aeron_errmsg());
+    if (replay_merge->is_replay_active && !aeron_is_closed(replay_merge->aeron))
+    {
+        aeron_archive_replay_merge_stop_replay(replay_merge);
+    }
+cleanup:
+    if (NULL != replay_merge->image)
+    {
+        aeron_image_release(replay_merge->image);
+        replay_merge->image = NULL;
+    }
     aeron_uri_string_builder_close(&replay_merge->replay_channel_builder);
     aeron_free(replay_merge->replay_destination);
     aeron_free(replay_merge->live_destination);
     aeron_free(replay_merge->replay_endpoint);
     aeron_free(replay_merge);
 
-    return 0;
+    if (result < 0) { AERON_SET_ERR(saved_error, "%s", saved_message); }
+    return result;
 }
 
 int aeron_archive_replay_merge_do_work(int *work_count_p, aeron_archive_replay_merge_t *replay_merge)
@@ -419,7 +435,7 @@ bool aeron_archive_replay_merge_is_live_added(aeron_archive_replay_merge_t *repl
 static int aeron_archive_replay_merge_resolve_replay_port(int *work_count_p, aeron_archive_replay_merge_t *replay_merge, long long now_ms)
 {
     char resolved_endpoint[AERON_CLIENT_MAX_LOCAL_ADDRESS_STR_LEN] = { 0 };
-    int rc = aeron_subscription_resolved_endpoint(replay_merge->subscription, resolved_endpoint, AERON_URI_MAX_LENGTH);
+    int rc = aeron_subscription_resolved_endpoint(replay_merge->subscription, resolved_endpoint, sizeof(resolved_endpoint));
 
     if (rc < 0)
     {
@@ -458,10 +474,13 @@ static int aeron_archive_replay_merge_resolve_replay_port(int *work_count_p, aer
 
         snprintf(dest, replay_merge->replay_endpoint_malloced_len - dest_idx, "%s", p);
 
-        aeron_uri_string_builder_put(
+        if (aeron_uri_string_builder_put(
             &replay_merge->replay_channel_builder,
             AERON_UDP_CHANNEL_ENDPOINT_KEY,
-            replay_merge->replay_endpoint);
+            replay_merge->replay_endpoint) < 0)
+        {
+            return -1;
+        }
 
         replay_merge->time_of_last_progress_ms = now_ms;
 
@@ -519,6 +538,7 @@ static int aeron_archive_replay_merge_get_recording_position(int *work_count_p, 
     return 0;
 }
 
+/* DEV-702: a replay-channel build failure fails the poll */
 static int aeron_archive_replay_merge_replay(int *work_count_p, aeron_archive_replay_merge_t *replay_merge, long long now_ms)
 {
     int work_count = 0;
@@ -529,7 +549,11 @@ static int aeron_archive_replay_merge_replay(int *work_count_p, aeron_archive_re
 
         int64_t correlation_id = aeron_archive_next_correlation_id(replay_merge->aeron_archive);
 
-        aeron_uri_string_builder_sprint(&replay_merge->replay_channel_builder, replay_channel, sizeof(replay_channel));
+        if (aeron_uri_string_builder_sprint(&replay_merge->replay_channel_builder, replay_channel, sizeof(replay_channel)) < 0)
+        {
+            AERON_APPEND_ERR("%s", "");
+            return -1;
+        }
 
         aeron_archive_replay_params_t replay_params;
         aeron_archive_replay_params_init(&replay_params);

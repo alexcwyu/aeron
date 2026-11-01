@@ -20,6 +20,8 @@
 #include "aeronc.h"
 #include "util/aeron_bitutil.h"
 #include "concurrent/aeron_atomic.h"
+#include "concurrent/aeron_rb.h"
+#include "concurrent/aeron_broadcast_descriptor.h"
 #include "util/aeron_fileutil.h"
 
 #define AERON_CNC_FILE "cnc.dat"
@@ -95,6 +97,7 @@ inline size_t aeron_cnc_computed_length(size_t total_length_of_buffers, size_t a
     return AERON_ALIGN(AERON_CNC_VERSION_AND_META_DATA_LENGTH + total_length_of_buffers, alignment);
 }
 
+/* DEV-701: validates region lengths, alignment and ring capacities; the pinned C only sums the lengths */
 inline bool aeron_cnc_is_file_length_sufficient(aeron_mapped_file_t *cnc_mmap)
 {
     if (cnc_mmap->length < AERON_CNC_VERSION_AND_META_DATA_LENGTH)
@@ -103,14 +106,36 @@ inline bool aeron_cnc_is_file_length_sufficient(aeron_mapped_file_t *cnc_mmap)
     }
 
     aeron_cnc_metadata_t *metadata = (aeron_cnc_metadata_t *)cnc_mmap->addr;
-    size_t cnc_length = AERON_CNC_VERSION_AND_META_DATA_LENGTH +
-        (size_t)metadata->to_driver_buffer_length +
-        (size_t)metadata->to_clients_buffer_length +
-        (size_t)metadata->counter_metadata_buffer_length +
-        (size_t)metadata->counter_values_buffer_length +
-        (size_t)metadata->error_log_buffer_length;
+    const int32_t lengths[] = {
+        metadata->to_driver_buffer_length, metadata->to_clients_buffer_length,
+        metadata->counter_metadata_buffer_length, metadata->counter_values_buffer_length,
+        metadata->error_log_buffer_length };
+    size_t remaining = cnc_mmap->length - AERON_CNC_VERSION_AND_META_DATA_LENGTH;
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++)
+    {
+        /* The last region (the error log) is not read at a computed alignment, and the drivers accept any size for it. */
+        const bool unaligned = i + 1 < sizeof(lengths) / sizeof(lengths[0]) && lengths[i] % sizeof(int64_t) != 0;
+        if (lengths[i] < 0 || (size_t)lengths[i] > remaining || unaligned)
+        {
+            return false;
+        }
+        remaining -= (size_t)lengths[i];
+    }
+    if (cnc_mmap->length - remaining > UINT32_MAX ||
+        metadata->to_driver_buffer_length <= (int32_t)AERON_RB_TRAILER_LENGTH ||
+        metadata->to_clients_buffer_length <= (int32_t)AERON_BROADCAST_BUFFER_TRAILER_LENGTH)
+    {
+        return false;
+    }
+    size_t command_capacity = (size_t)metadata->to_driver_buffer_length - AERON_RB_TRAILER_LENGTH;
+    size_t response_capacity = (size_t)metadata->to_clients_buffer_length - AERON_BROADCAST_BUFFER_TRAILER_LENGTH;
+    if (!AERON_IS_POWER_OF_TWO(command_capacity) || !AERON_IS_POWER_OF_TWO(response_capacity))
+    {
+        return false;
+    }
+    return (size_t)metadata->counter_metadata_buffer_length / AERON_COUNTER_METADATA_LENGTH >=
+        (size_t)metadata->counter_values_buffer_length / AERON_COUNTER_VALUE_LENGTH;
 
-    return cnc_mmap->length >= cnc_length;
 }
 
 int32_t aeron_cnc_version_volatile(aeron_cnc_metadata_t *metadata);

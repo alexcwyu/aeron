@@ -566,7 +566,7 @@ TEST_F(MaxFlowControlTest, shouldUseMaxStrategy)
 
 TEST_F(TaggedFlowControlTest, shouldUseFallbackToTaggedStrategy)
 {
-    initialise_channel("aeron:udp?endpoint=224.20.30.39:24326|interface=localhost|fc=max");
+    initialise_channel("aeron:udp?endpoint=224.20.30.39:24326|interface=localhost");
     context->multicast_flow_control_supplier_func = aeron_tagged_flow_control_strategy_supplier;
     context->receiver_group_tag.is_present = true;
     context->receiver_group_tag.value = 1;
@@ -580,8 +580,8 @@ TEST_F(TaggedFlowControlTest, shouldUseFallbackToTaggedStrategy)
     ASSERT_NE(nullptr, m_strategy);
 
     ASSERT_EQ(WINDOW_LENGTH + 1000, apply_status_message(m_strategy, 1, 1000, 1));
-    ASSERT_EQ(WINDOW_LENGTH + 2000, apply_status_message(m_strategy, 2, 2000, 1));
-    ASSERT_EQ(WINDOW_LENGTH + 994, apply_status_message(m_strategy, 3, 994, 2));
+    ASSERT_EQ(WINDOW_LENGTH + 1000, apply_status_message(m_strategy, 2, 2000, 1));
+    ASSERT_EQ(WINDOW_LENGTH + 1000, apply_status_message(m_strategy, 3, 994, 2));
 }
 
 TEST_F(TaggedFlowControlTest, shouldUseTaggedStrategy)

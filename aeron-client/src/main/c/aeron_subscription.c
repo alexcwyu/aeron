@@ -21,6 +21,7 @@
 #include "status/aeron_local_sockaddr.h"
 #include "uri/aeron_uri.h"
 
+/* DEV-701: every failure path releases what was acquired */
 int aeron_subscription_create(
     aeron_subscription_t **subscription,
     aeron_client_conductor_t *conductor,
@@ -51,6 +52,7 @@ int aeron_subscription_create(
 
     if (aeron_subscription_alloc_image_list(&_subscription->conductor_fields.image_lists_head.next_list, 0) < 0)
     {
+        aeron_free(_subscription);
         return -1;
     }
 

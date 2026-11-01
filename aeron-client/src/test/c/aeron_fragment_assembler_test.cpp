@@ -180,7 +180,7 @@ TEST_F(CFragmentAssemblerTest, shouldReassembleFromTwoFragments)
         aeron_header_values_t header_values;
         EXPECT_EQ(0, aeron_header_values(header, &header_values));
         EXPECT_EQ(initialTermId, header_values.initial_term_id);
-        EXPECT_EQ(positionBitsToShift, header_values.position_bits_to_shift);
+        EXPECT_EQ(positionBitsToShift, static_cast<size_t>(header_values.position_bits_to_shift));
         EXPECT_EQ(AERON_DATA_HEADER_LENGTH + (2 * fragmentLength), header_values.frame.frame_length);
         EXPECT_EQ((uint8_t)(AERON_DATA_HEADER_END_FLAG | AERON_DATA_HEADER_BEGIN_FLAG | AERON_DATA_HEADER_EOS_FLAG), header_values.frame.flags);
         EXPECT_EQ(version, header_values.frame.version);
@@ -189,7 +189,7 @@ TEST_F(CFragmentAssemblerTest, shouldReassembleFromTwoFragments)
         EXPECT_EQ(sessionId, header_values.frame.session_id);
         EXPECT_EQ(streamId, header_values.frame.stream_id);
         EXPECT_EQ(termId, header_values.frame.term_id);
-        EXPECT_EQ(reservedValue, header_values.frame.reserved_value);
+        EXPECT_EQ(reservedValue, static_cast<int64_t>(header_values.frame.reserved_value));
         EXPECT_EQ(expectedPosition, ::aeron_header_position(header));
         verifyPayload(buffer, length);
     };
@@ -265,7 +265,7 @@ TEST_F(CFragmentAssemblerTest, shouldReassembleFromThreeFragments)
         EXPECT_EQ(SESSION_ID, header_values.frame.session_id);
         EXPECT_EQ(streamId, header_values.frame.stream_id);
         EXPECT_EQ(termId, header_values.frame.term_id);
-        EXPECT_EQ(reservedValue, header_values.frame.reserved_value);
+        EXPECT_EQ(reservedValue, static_cast<int64_t>(header_values.frame.reserved_value));
         EXPECT_EQ(expectedPosition, aeron_header_position(header));
         verifyPayload(buffer, length);
     };

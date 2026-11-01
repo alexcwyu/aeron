@@ -14,7 +14,10 @@
  * limitations under the License.
  */
 
+#include <cerrno>
 #include <cstdint>
+#include <string>
+#include <algorithm>
 #include <thread>
 #include <functional>
 #include <tuple>
@@ -1293,7 +1296,7 @@ TEST_F(ClientConductorTest, shouldAddClientInfoToTheHeartbeatCounterLabel)
         label.length());
     ASSERT_GT(counter_id, -1);
 
-    char counterLabel[100];
+    char counterLabel[AERON_COUNTER_MAX_LABEL_LENGTH];
     memset(counterLabel, '\0', sizeof(counterLabel));
     ASSERT_EQ(label.length(), aeron_counters_reader_counter_label(
         &m_conductor.counters_reader, counter_id, counterLabel, sizeof(counterLabel)));
@@ -1302,11 +1305,13 @@ TEST_F(ClientConductorTest, shouldAddClientInfoToTheHeartbeatCounterLabel)
 
     doWorkForNs((int64_t)m_context->keepalive_interval_ns * 2, true);
 
-    ASSERT_GT(aeron_counters_reader_counter_label(
-        &m_conductor.counters_reader, counter_id, counterLabel, sizeof(counterLabel)), label.length());
+    const int copiedLabelLength = aeron_counters_reader_counter_label(
+        &m_conductor.counters_reader, counter_id, counterLabel, sizeof(counterLabel));
+    ASSERT_GT(copiedLabelLength, label.length());
+    ASSERT_LE(static_cast<size_t>(copiedLabelLength), sizeof(counterLabel));
     ASSERT_EQ(
         label + " name=test client name version=" + aeron_version_text() + " commit=" + aeron_version_gitsha(),
-        std::string(counterLabel));
+        std::string(counterLabel, static_cast<size_t>(copiedLabelLength)));
 }
 
 TEST_F(ClientConductorTest, shouldAddClientInfoToTheHeartbeatCounterLabelUpToMaxLength)
@@ -1336,11 +1341,13 @@ TEST_F(ClientConductorTest, shouldAddClientInfoToTheHeartbeatCounterLabelUpToMax
 
     doWorkForNs((int64_t)m_context->keepalive_interval_ns * 2, true);
 
-    ASSERT_GT(aeron_counters_reader_counter_label(
-        &m_conductor.counters_reader, counter_id, counterLabel, sizeof(counterLabel)), label.length());
+    const int copiedLabelLength = aeron_counters_reader_counter_label(
+        &m_conductor.counters_reader, counter_id, counterLabel, sizeof(counterLabel));
+    ASSERT_GT(copiedLabelLength, label.length());
+    ASSERT_LE(static_cast<size_t>(copiedLabelLength), sizeof(counterLabel));
     ASSERT_EQ(
         label + std::string(" name=test").append(366, 'p'),
-        std::string(counterLabel));
+        std::string(counterLabel, std::find(counterLabel, counterLabel + copiedLabelLength, '\0')));
 }
 
 TEST_F(ClientConductorTest, shouldAddStaticCounterSuccessfully)
@@ -1375,6 +1382,7 @@ TEST_F(ClientConductorTest, shouldAddStaticCounterSuccessfully)
 
 TEST_F(ClientConductorTest, shouldReturnRandomSessionIdIfControlProtolVersionNotSatisfied)
 {
+    // DEV-697: Preserve the oracle case identity; queued manual completion requires a real duty cycle.
     aeron_async_get_next_available_session_id_t *async = nullptr;
 
     m_conductor.control_protocol_version = 1;
@@ -1382,6 +1390,8 @@ TEST_F(ClientConductorTest, shouldReturnRandomSessionIdIfControlProtolVersionNot
     const int32_t streamId = 43;
     ASSERT_EQ(aeron_client_conductor_async_get_next_available_session_id(&async, &m_conductor, streamId), 0);
     ASSERT_EQ(streamId, async->stream_id);
+    ASSERT_EQ(AERON_CLIENT_REGISTRATION_STATUS_AWAITING, async->registration_status);
+    doWork();
     ASSERT_EQ(AERON_CLIENT_REGISTRATION_STATUS_REGISTERED, async->registration_status);
     int32_t nextSessionId = async->resource.next_session_id;
 
@@ -1391,6 +1401,8 @@ TEST_F(ClientConductorTest, shouldReturnRandomSessionIdIfControlProtolVersionNot
 
     ASSERT_EQ(aeron_client_conductor_async_get_next_available_session_id(&async, &m_conductor, streamId), 0);
     ASSERT_EQ(streamId, async->stream_id);
+    ASSERT_EQ(AERON_CLIENT_REGISTRATION_STATUS_AWAITING, async->registration_status);
+    doWork();
     ASSERT_EQ(AERON_CLIENT_REGISTRATION_STATUS_REGISTERED, async->registration_status);
     int32_t nextSessionId2 = async->resource.next_session_id;
     ASSERT_EQ(aeron_async_next_session_id_poll(&sessionId, async), 1) << aeron_errmsg();
@@ -1400,6 +1412,7 @@ TEST_F(ClientConductorTest, shouldReturnRandomSessionIdIfControlProtolVersionNot
 
 TEST_F(ClientConductorTest, shouldNotLeakAsyncResourceWhenCallingNextSessionIdAndWrongControlProtocolVersionInvoker)
 {
+    // DEV-697: Preserve the oracle case identity; queued manual completion requires a real duty cycle.
     aeron_async_get_next_available_session_id_t *async = nullptr;
 
     m_conductor.invoker_mode = true;
@@ -1408,6 +1421,8 @@ TEST_F(ClientConductorTest, shouldNotLeakAsyncResourceWhenCallingNextSessionIdAn
     const int32_t streamId = 43;
     ASSERT_EQ(aeron_client_conductor_async_get_next_available_session_id(&async, &m_conductor, streamId), 0);
     ASSERT_EQ(streamId, async->stream_id);
+    ASSERT_EQ(AERON_CLIENT_REGISTRATION_STATUS_AWAITING, async->registration_status);
+    doWork();
     ASSERT_EQ(AERON_CLIENT_REGISTRATION_STATUS_REGISTERED, async->registration_status);
     ASSERT_NE(0, async->resource.next_session_id);
 }
@@ -2157,24 +2172,24 @@ TEST_F(ClientConductorTest, shouldNotifyOnCloseCompleteWhenClientConductorIsBein
     EXPECT_EQ(aeron_async_add_counter_poll(&counter, async), 1) << aeron_errmsg();
     EXPECT_NE(nullptr, counter);
 
-    std::atomic<bool> on_close_called(false);
+    std::atomic<int> on_close_called(0);
     auto on_close_complete = [](void* clientd)
     {
-        auto flag = static_cast<std::atomic<bool>*>(clientd);
-        flag->store(true);
+        auto flag = static_cast<std::atomic<int>*>(clientd);
+        flag->fetch_add(1);
     };
 
     // register `on_close` callback but do not process actual close
     EXPECT_EQ(
         0,
         aeron_client_conductor_async_close_counter(&m_conductor, counter, on_close_complete, &on_close_called));
-    EXPECT_FALSE(on_close_called);
+    EXPECT_EQ(0, on_close_called.load());
     EXPECT_EQ(counter, aeron_int64_to_ptr_hash_map_get(&m_conductor.resource_by_id_map, registration_id));
 
     aeron_client_conductor_on_close(&m_conductor);
     m_conductor_isClosed = true;
 
-    EXPECT_TRUE(on_close_called);
+    EXPECT_EQ(1, on_close_called.load());
 }
 
 TEST_F(ClientConductorTest, shouldAsyncCloseStaticCounter)
@@ -2608,7 +2623,10 @@ TEST_F(ClientConductorTest, shouldFreeRemoveResourceCmdImmediatelyInInvokerMode)
     ASSERT_EQ(aeron_client_conductor_async_remove_resource(
         registration_id, AERON_CLIENT_MANAGED_RESOURCE_TYPE_SUBSCRIPTION, &m_conductor, on_remove, &removed), 0);
 
-    EXPECT_TRUE(removed) << "invoker mode processes the remove cmd synchronously in the caller";
+    // DEV-697: The retained oracle identity originally asserted inline removal; the safe manual path is queued.
+    EXPECT_FALSE(removed);
+    doWork();
+    EXPECT_TRUE(removed) << "queued invoker removal completes on the conductor duty cycle";
 }
 
 TEST_F(ClientConductorTest, shouldSupportConcurrentAsyncRemoveResourceFromMultipleThreads)
@@ -2728,3 +2746,356 @@ TEST_F(ClientConductorTest, shouldDrainQueuedRemoveCmdsFromProducerThreadOnClose
         << "Every successfully-offered cmd must have had its on_complete fired "
            "(either by doWork during the burst or by the close-time drain).";
 }
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+struct ConductorAllocationReset { ~ConductorAllocationReset() { aeron_alloc_fail_after(-1); } };
+
+class ConductorInjectedErrorCapture
+{
+public:
+    explicit ConductorInjectedErrorCapture(aeron_client_conductor_t &conductor) :
+        m_conductor(conductor),
+        m_saved_handler(conductor.error_handler),
+        m_saved_clientd(conductor.error_handler_clientd)
+    {
+        conductor.error_handler = capture;
+        conductor.error_handler_clientd = this;
+    }
+
+    ~ConductorInjectedErrorCapture()
+    {
+        m_conductor.error_handler = m_saved_handler;
+        m_conductor.error_handler_clientd = m_saved_clientd;
+        EXPECT_EQ(m_expected_errors, m_observed_errors) << "unexpected or missing conductor error callback";
+    }
+
+    ConductorInjectedErrorCapture(const ConductorInjectedErrorCapture &) = delete;
+    ConductorInjectedErrorCapture &operator=(const ConductorInjectedErrorCapture &) = delete;
+
+    void expect_injected_failure(const char *site)
+    {
+        m_expected_errors = 1;
+        m_expected_site = site;
+    }
+
+    void verify_injected_failure() const
+    {
+        EXPECT_EQ(1u, m_observed_errors);
+    }
+
+private:
+    static void capture(void *clientd, int error_code, const char *message)
+    {
+        auto &self = *static_cast<ConductorInjectedErrorCapture *>(clientd);
+        ++self.m_observed_errors;
+        EXPECT_EQ(1u, self.m_expected_errors) << "conductor error outside the armed allocation failure";
+        EXPECT_EQ(1u, self.m_observed_errors) << "multiple conductor errors for one injected allocation";
+        EXPECT_EQ(AERON_ERROR_CODE_GENERIC_ERROR, error_code);
+        EXPECT_EQ(ENOMEM, aeron_errcode());
+        EXPECT_NE(nullptr, message);
+        const std::string text(nullptr == message ? "" : message);
+        EXPECT_NE(std::string::npos, text.find("injected allocation failure")) << text;
+        if (nullptr != self.m_expected_site)
+        {
+            EXPECT_NE(std::string::npos, text.find(self.m_expected_site)) << text;
+        }
+    }
+
+    aeron_client_conductor_t &m_conductor;
+    aeron_error_handler_t m_saved_handler;
+    void *m_saved_clientd;
+    const char *m_expected_site = nullptr;
+    unsigned m_expected_errors = 0;
+    unsigned m_observed_errors = 0;
+};
+
+class CounterAdoptionFailureTest : public ClientConductorTest,
+    public testing::WithParamInterface<std::tuple<bool, int>> {};
+
+TEST_P(CounterAdoptionFailureTest, releasesUnpublishedCounterAndAllowsFreshRegistration)
+{
+    ConductorAllocationReset reset;
+    ConductorInjectedErrorCapture errors(m_conductor);
+    const bool is_static = std::get<0>(GetParam());
+    const int stage = std::get<1>(GetParam());
+    const auto old_capacity = m_conductor.resource_by_id_map.capacity;
+    const auto old_threshold = m_conductor.resource_by_id_map.resize_threshold;
+    auto add = [&](aeron_async_add_counter_t **async)
+    {
+        return is_static ? aeron_client_conductor_async_add_static_counter(
+            async, &m_conductor, 1000, nullptr, 0, "retry", 5, 777) :
+            aeron_client_conductor_async_add_counter(async, &m_conductor, 1000, nullptr, 0, "retry", 5);
+    };
+    aeron_async_add_counter_t *async = nullptr;
+    ASSERT_EQ(0, add(&async)); doWork();
+    const int64_t failed_id = async->registration_id;
+    m_conductor.resource_by_id_map.resize_threshold = 0;
+    if (is_static) { transmitOnStaticCounter(async, 42); } else { transmitOnCounterReady(async); }
+    errors.expect_injected_failure(0 == stage ? "aeron_counter_create" : "aeron_int64_to_ptr_hash_map_rehash");
+    aeron_alloc_fail_after(stage); doWork();
+    aeron_alloc_fail_after(-1);
+    errors.verify_injected_failure();
+    EXPECT_EQ(old_capacity, m_conductor.resource_by_id_map.capacity);
+    EXPECT_EQ(0u, m_conductor.resource_by_id_map.size);
+    EXPECT_EQ(nullptr, aeron_int64_to_ptr_hash_map_get(&m_conductor.resource_by_id_map, failed_id));
+    aeron_counter_t *counter = nullptr;
+    EXPECT_EQ(-1, aeron_async_add_counter_poll(&counter, async)); EXPECT_EQ(nullptr, counter);
+    doWork();
+    m_conductor.resource_by_id_map.resize_threshold = old_threshold;
+    ASSERT_EQ(0, add(&async)); doWork();
+    if (is_static) { transmitOnStaticCounter(async, 42); } else { transmitOnCounterReady(async); }
+    doWork();
+    ASSERT_EQ(1, aeron_async_add_counter_poll(&counter, async)); ASSERT_NE(nullptr, counter);
+    EXPECT_EQ(0, aeron_counter_close(counter, nullptr, nullptr)); doWork();
+    EXPECT_EQ(0u, m_conductor.resource_by_id_map.size);
+}
+
+INSTANTIATE_TEST_SUITE_P(AllocationStages, CounterAdoptionFailureTest,
+    testing::Combine(testing::Bool(), testing::Values(0, 1, 2)));
+
+class PublicationAdoptionFailureTest : public ClientConductorTest,
+    public testing::WithParamInterface<std::tuple<bool, int>> {};
+
+TEST_P(PublicationAdoptionFailureTest, releasesUnpublishedPublicationAndLogReferenceThenRetries)
+{
+    ConductorAllocationReset reset;
+    ConductorInjectedErrorCapture errors(m_conductor);
+    const bool exclusive = std::get<0>(GetParam());
+    const int stage = std::get<1>(GetParam());
+    const auto threshold = m_conductor.resource_by_id_map.resize_threshold;
+    aeron_async_add_publication_t *async = nullptr;
+    auto add = [&]()
+    {
+        return exclusive ? aeron_client_conductor_async_add_exclusive_publication(
+            &async, &m_conductor, URI_RESERVED, STREAM_ID) :
+            aeron_client_conductor_async_add_publication(&async, &m_conductor, URI_RESERVED, STREAM_ID);
+    };
+    ASSERT_EQ(0, add()); doWork();
+    const int64_t failed_id = async->registration_id;
+    createLogFile(m_logFileName);
+    aeron_log_buffer_t *log = nullptr;
+    ASSERT_EQ(0, aeron_log_buffer_create(&log, m_logFileName.c_str(), failed_id, false));
+    ASSERT_EQ(0, aeron_int64_to_ptr_hash_map_put(&m_conductor.log_buffer_by_id_map, failed_id, log));
+    m_conductor.resource_by_id_map.resize_threshold = 0;
+    transmitOnPublicationReady(async, m_logFileName, exclusive);
+    errors.expect_injected_failure(0 == stage ?
+        (exclusive ? "aeron_exclusive_publication_create" : "aeron_publication_create") :
+        "aeron_int64_to_ptr_hash_map_rehash");
+    aeron_alloc_fail_after(stage); doWork(); aeron_alloc_fail_after(-1);
+    errors.verify_injected_failure();
+    EXPECT_EQ(0u, m_conductor.resource_by_id_map.size);
+    EXPECT_EQ(0u, m_conductor.log_buffer_by_id_map.size);
+    EXPECT_EQ(nullptr, aeron_int64_to_ptr_hash_map_get(&m_conductor.resource_by_id_map, failed_id));
+    aeron_publication_t *publication = nullptr;
+    aeron_exclusive_publication_t *exclusive_publication = nullptr;
+    EXPECT_EQ(-1, exclusive ? aeron_async_add_exclusive_publication_poll(&exclusive_publication, async) :
+        aeron_async_add_publication_poll(&publication, async));
+    EXPECT_EQ(nullptr, publication); EXPECT_EQ(nullptr, exclusive_publication); doWork();
+    m_conductor.resource_by_id_map.resize_threshold = threshold;
+    ASSERT_EQ(0, add()); doWork(); transmitOnPublicationReady(async, m_logFileName, exclusive); doWork();
+    ASSERT_EQ(1, exclusive ? aeron_async_add_exclusive_publication_poll(&exclusive_publication, async) :
+        aeron_async_add_publication_poll(&publication, async));
+    EXPECT_EQ(0, exclusive ? aeron_exclusive_publication_close(exclusive_publication, nullptr, nullptr) :
+        aeron_publication_close(publication, nullptr, nullptr)); doWork();
+    EXPECT_EQ(0u, m_conductor.log_buffer_by_id_map.size);
+}
+
+INSTANTIATE_TEST_SUITE_P(AllocationStages, PublicationAdoptionFailureTest,
+    testing::Combine(testing::Bool(), testing::Values(0, 1, 2)));
+
+TEST_F(ClientConductorTest, failedPublicationAdoptionPreservesExistingSharedLogOwner)
+{
+    ConductorAllocationReset reset;
+    ConductorInjectedErrorCapture errors(m_conductor);
+    aeron_async_add_publication_t *async = nullptr;
+    ASSERT_EQ(0, aeron_client_conductor_async_add_publication(&async, &m_conductor, URI_RESERVED, STREAM_ID));
+    doWork(); createLogFile(m_logFileName); transmitOnPublicationReady(async, m_logFileName, false); doWork();
+    aeron_publication_t *first = nullptr;
+    ASSERT_EQ(1, aeron_async_add_publication_poll(&first, async)); ASSERT_NE(nullptr, first);
+    auto log = first->log_buffer;
+    ASSERT_EQ(1, log->refcnt);
+    ASSERT_EQ(0, aeron_client_conductor_async_add_publication(&async, &m_conductor, URI_RESERVED, STREAM_ID));
+    doWork();
+    m_conductor.resource_by_id_map.resize_threshold = m_conductor.resource_by_id_map.size;
+    transmitOnPublicationReady(async, m_logFileName, false, first->original_registration_id);
+    errors.expect_injected_failure("aeron_int64_to_ptr_hash_map_rehash");
+    aeron_alloc_fail_after(1); doWork(); aeron_alloc_fail_after(-1);
+    errors.verify_injected_failure();
+    aeron_publication_t *failed = nullptr;
+    EXPECT_EQ(-1, aeron_async_add_publication_poll(&failed, async)); EXPECT_EQ(nullptr, failed);
+    EXPECT_EQ(1, log->refcnt);
+    EXPECT_EQ(log, aeron_int64_to_ptr_hash_map_get(&m_conductor.log_buffer_by_id_map, first->original_registration_id));
+    EXPECT_EQ(first, aeron_int64_to_ptr_hash_map_get(&m_conductor.resource_by_id_map, first->registration_id));
+    aeron_publication_constants_t constants{};
+    EXPECT_EQ(0, aeron_publication_constants(first, &constants)); EXPECT_STREQ(URI_RESERVED, constants.channel);
+    EXPECT_EQ(0, aeron_publication_close(first, nullptr, nullptr)); doWork();
+    EXPECT_EQ(0u, m_conductor.resource_by_id_map.size); EXPECT_EQ(0u, m_conductor.log_buffer_by_id_map.size);
+}
+
+class SubscriptionAdoptionFailureTest : public ClientConductorTest,
+    public testing::WithParamInterface<int> {};
+
+TEST_P(SubscriptionAdoptionFailureTest, releasesPartialOrUnpublishedSubscriptionThenRetries)
+{
+    ConductorAllocationReset reset;
+    ConductorInjectedErrorCapture errors(m_conductor);
+    auto threshold = m_conductor.resource_by_id_map.resize_threshold;
+    aeron_async_add_subscription_t *async = nullptr;
+    auto add = [&]() { return aeron_client_conductor_async_add_subscription(
+        &async, &m_conductor, SUB_URI, STREAM_ID, nullptr, nullptr, nullptr, nullptr); };
+    ASSERT_EQ(0, add()); doWork();
+    auto failed_id = async->registration_id;
+    m_conductor.resource_by_id_map.resize_threshold = 0;
+    transmitOnSubscriptionReady(async);
+    errors.expect_injected_failure(0 == GetParam() ? "aeron_subscription_create" :
+        (1 == GetParam() ? "aeron_subscription_alloc_image_list" : "aeron_int64_to_ptr_hash_map_rehash"));
+    aeron_alloc_fail_after(GetParam()); doWork(); aeron_alloc_fail_after(-1);
+    errors.verify_injected_failure();
+    EXPECT_EQ(0u, m_conductor.resource_by_id_map.size);
+    EXPECT_EQ(nullptr, aeron_int64_to_ptr_hash_map_get(&m_conductor.resource_by_id_map, failed_id));
+    aeron_subscription_t *subscription = nullptr;
+    EXPECT_EQ(-1, aeron_async_add_subscription_poll(&subscription, async)); EXPECT_EQ(nullptr, subscription);
+    doWork(); m_conductor.resource_by_id_map.resize_threshold = threshold;
+    ASSERT_EQ(0, add()); doWork(); transmitOnSubscriptionReady(async); doWork();
+    ASSERT_EQ(1, aeron_async_add_subscription_poll(&subscription, async)); ASSERT_NE(nullptr, subscription);
+    EXPECT_EQ(0, aeron_subscription_close(subscription, nullptr, nullptr)); doWork();
+    EXPECT_EQ(0u, m_conductor.resource_by_id_map.size);
+}
+
+INSTANTIATE_TEST_SUITE_P(AllocationStages, SubscriptionAdoptionFailureTest, testing::Values(0, 1, 2, 3));
+
+class ImageAdoptionFailureTest : public ClientConductorTest,
+    public testing::WithParamInterface<int> {};
+
+TEST_P(ImageAdoptionFailureTest, releasesPartialOrUnpublishedImageAndLogThenRetries)
+{
+    ConductorAllocationReset reset;
+    ConductorInjectedErrorCapture errors(m_conductor);
+    aeron_async_add_subscription_t *async = nullptr;
+    aeron_subscription_t *subscription = nullptr;
+    int available = 0;
+    auto on_available = [](void *clientd, aeron_subscription_t *, aeron_image_t *)
+    { ++*static_cast<int *>(clientd); };
+    ASSERT_EQ(0, aeron_client_conductor_async_add_subscription(
+        &async, &m_conductor, SUB_URI, STREAM_ID, on_available, &available, nullptr, nullptr));
+    doWork(); transmitOnSubscriptionReady(async); doWork();
+    ASSERT_EQ(1, aeron_async_add_subscription_poll(&subscription, async));
+    createLogFile(m_logFileName);
+    constexpr int64_t image_id = 777;
+    aeron_log_buffer_t *log = nullptr;
+    ASSERT_EQ(0, aeron_log_buffer_create(&log, m_logFileName.c_str(), image_id, false));
+    ASSERT_EQ(0, aeron_int64_to_ptr_hash_map_put(&m_conductor.log_buffer_by_id_map, image_id, log));
+    auto threshold = m_conductor.image_by_key_map.resize_threshold;
+    m_conductor.image_by_key_map.resize_threshold = 0;
+    std::vector<uint8_t> response_buffer(sizeof(aeron_image_buffers_ready_t) +
+        2 * sizeof(int32_t) + AERON_ALIGN(m_logFileName.size(), sizeof(int32_t)));
+    auto *response = reinterpret_cast<aeron_image_buffers_ready_t *>(response_buffer.data());
+    response->correlation_id = image_id; response->session_id = SESSION_ID; response->stream_id = STREAM_ID;
+    response->subscriber_registration_id = subscription->registration_id; response->subscriber_position_id = 12;
+    const int32_t log_length = static_cast<int32_t>(m_logFileName.size());
+    memcpy(response_buffer.data() + sizeof(*response), &log_length, sizeof(log_length));
+    memcpy(response_buffer.data() + sizeof(*response) + sizeof(log_length), m_logFileName.data(), log_length);
+    auto transmit = [&]() { return aeron_broadcast_transmitter_transmit(
+        &m_to_clients, AERON_RESPONSE_ON_AVAILABLE_IMAGE, response_buffer.data(), response_buffer.size()); };
+    ASSERT_EQ(0, transmit());
+    errors.expect_injected_failure(GetParam() < 2 ? "aeron_image_create" :
+        (GetParam() < 4 ? "aeron_array_to_ptr_hash_map_rehash" : "aeron_subscription_alloc_image_list"));
+    aeron_alloc_fail_after(GetParam()); doWork(); aeron_alloc_fail_after(-1);
+    errors.verify_injected_failure();
+    EXPECT_EQ(0, available); EXPECT_EQ(0, aeron_subscription_image_count(subscription));
+    EXPECT_EQ(0u, m_conductor.image_by_key_map.size); EXPECT_EQ(0u, m_conductor.log_buffer_by_id_map.size);
+    m_conductor.image_by_key_map.resize_threshold = threshold;
+    ASSERT_EQ(0, transmit()); doWork();
+    EXPECT_EQ(1, available); EXPECT_EQ(1, aeron_subscription_image_count(subscription));
+    EXPECT_EQ(1u, m_conductor.image_by_key_map.size);
+    EXPECT_EQ(0, aeron_subscription_close(subscription, nullptr, nullptr)); doWork();
+    EXPECT_EQ(0u, m_conductor.image_by_key_map.size); EXPECT_EQ(0u, m_conductor.log_buffer_by_id_map.size);
+}
+
+INSTANTIATE_TEST_SUITE_P(AllocationStages, ImageAdoptionFailureTest, testing::Values(0, 1, 2, 3, 4));
+#endif
+
+TEST_F(ClientConductorTest, shouldDeleteClosedStaticNativeHandleOnShutdownWithoutRemovingDriverCounter)
+{
+    m_conductor.invoker_mode = false;
+    aeron_async_add_counter_t *async = nullptr;
+    aeron_counter_t *counter = nullptr;
+    ASSERT_EQ(0, aeron_client_conductor_async_add_static_counter(
+        &async, &m_conductor, 1000, nullptr, 0, "owned", 5, 777));
+    doWork(); transmitOnStaticCounter(async, 42); doWork();
+    ASSERT_EQ(1, aeron_async_add_counter_poll(&counter, async));
+    auto value = aeron_counters_reader_addr(&m_conductor.counters_reader, 42);
+    aeron_counter_set_release(value, 1984);
+    int callbacks = 0;
+    auto on_close = [](void *clientd) { ++*static_cast<int *>(clientd); };
+    ASSERT_EQ(0, aeron_counter_close(counter, on_close, &callbacks));
+    ASSERT_TRUE(aeron_counter_is_closed(counter)); EXPECT_EQ(0, callbacks);
+    aeron_client_conductor_on_close(&m_conductor); m_conductor_isClosed = true;
+    EXPECT_EQ(1, callbacks); EXPECT_EQ(1984, aeron_counter_get_acquire(value));
+    int removes = 0;
+    auto reader = [](int32_t type, const void *, size_t, void *clientd)
+    { if (AERON_COMMAND_REMOVE_COUNTER == type) { ++*static_cast<int *>(clientd); } };
+    aeron_mpsc_rb_read(&m_to_driver, reader, &removes, SIZE_MAX);
+    EXPECT_EQ(0, removes);
+}
+
+
+class StaticCounterTimeoutBoundaryTest : public ClientConductorTest,
+    public testing::WithParamInterface<bool> {};
+
+TEST_P(StaticCounterTimeoutBoundaryTest, retainsOwnershipUntilShutdownWithoutRemovingDriverCounter)
+{
+    const bool closed = GetParam();
+    m_conductor.invoker_mode = false;
+    aeron_async_add_counter_t *async = nullptr;
+    aeron_counter_t *counter = nullptr;
+    ASSERT_EQ(0, aeron_client_conductor_async_add_static_counter(
+        &async, &m_conductor, 1000, nullptr, 0, "timeout-owned", 13, 777));
+    doWork(); transmitOnStaticCounter(async, 42); doWork();
+    ASSERT_EQ(1, aeron_async_add_counter_poll(&counter, async));
+    ASSERT_NE(nullptr, counter);
+    const int64_t correlation_id = counter->correlation_id;
+    auto value = aeron_counters_reader_addr(&m_conductor.counters_reader, 42);
+    aeron_counter_set_release(value, 1984);
+    int callbacks = 0;
+    auto on_close = [](void *clientd) { ++*static_cast<int *>(clientd); };
+    ASSERT_EQ(0, closed ? aeron_counter_close(counter, on_close, &callbacks) :
+        aeron_client_conductor_async_close_counter(&m_conductor, counter, on_close, &callbacks));
+    EXPECT_EQ(closed, aeron_counter_is_closed(counter));
+    EXPECT_EQ(0, callbacks);
+
+    int error_code = 0;
+    m_conductor.error_handler = save_last_errorcode;
+    m_conductor.error_handler_clientd = &error_code;
+    aeron_client_timeout_t timeout{};
+    timeout.client_id = m_conductor.client_id;
+    ASSERT_EQ(0, aeron_client_conductor_on_client_timeout(&m_conductor, &timeout));
+    EXPECT_EQ(AERON_CLIENT_ERROR_CLIENT_TIMEOUT, error_code);
+    EXPECT_TRUE(aeron_client_conductor_is_closed(&m_conductor));
+    EXPECT_EQ(0, callbacks);
+    EXPECT_EQ(counter, aeron_int64_to_ptr_hash_map_get(&m_conductor.resource_by_id_map, correlation_id));
+    EXPECT_EQ(closed, aeron_counter_is_closed(counter));
+    aeron_counter_constants_t constants{};
+    EXPECT_EQ(0, aeron_counter_constants(counter, &constants));
+    EXPECT_EQ(correlation_id, constants.correlation_id);
+    EXPECT_EQ(1984, aeron_counter_get_acquire(value));
+
+    aeron_client_conductor_on_close(&m_conductor); m_conductor_isClosed = true;
+    EXPECT_EQ(closed ? 1 : 0, callbacks);
+    EXPECT_EQ(1984, aeron_counter_get_acquire(value));
+    int removes = 0;
+    auto reader = [](int32_t type, const void *, size_t, void *clientd)
+    { if (AERON_COMMAND_REMOVE_COUNTER == type) { ++*static_cast<int *>(clientd); } };
+    aeron_mpsc_rb_read(&m_to_driver, reader, &removes, SIZE_MAX);
+    EXPECT_EQ(0, removes);
+    if (!closed)
+    {
+        EXPECT_FALSE(aeron_counter_is_closed(counter));
+        EXPECT_EQ(0, aeron_counter_constants(counter, &constants));
+        EXPECT_EQ(correlation_id, constants.correlation_id);
+        EXPECT_EQ(0, aeron_counter_delete(counter));
+        EXPECT_EQ(0, callbacks);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(CounterCloseStates, StaticCounterTimeoutBoundaryTest, testing::Bool());

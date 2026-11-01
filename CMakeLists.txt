@@ -102,21 +102,11 @@ if (NOT DEFINED CMAKE_C_EXTENSIONS)
     set(CMAKE_C_EXTENSIONS OFF)
 endif ()
 
-execute_process(
-    COMMAND git log -1 --format=%h --abbrev=10
-    WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-    OUTPUT_VARIABLE AERON_VERSION_GITSHA
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/native-source-identity.txt" AERON_VERSION_GITSHA LIMIT_COUNT 1)
 
-execute_process(
-    COMMAND git diff-index --quiet HEAD --
-    WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-    RESULT_VARIABLE AERON_GIT_DIFF_INDEX_RESULT
-)
-
-if (NOT AERON_GIT_DIFF_INDEX_RESULT EQUAL 0)
-    set(AERON_VERSION_GITSHA "${AERON_VERSION_GITSHA}+guilty")
+option(AERON_TEST_ALLOC_FAILURES "Enable deterministic native allocation failure tests" OFF)
+if (AERON_TEST_ALLOC_FAILURES)
+    add_compile_definitions(AERON_TEST_ALLOC_FAILURES)
 endif ()
 
 add_definitions(-DAERON_VERSION_TXT="${AERON_VERSION_TXT}")
@@ -364,39 +354,42 @@ if (NOT DEFINED BUILD_JAVA_VERSION)
 endif ()
 
 if (BUILD_AERON_ARCHIVE_API)
-    set(ARCHIVE_CODEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    set(ARCHIVE_C_CODEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/c")
+    # DEV-736: committed C codecs; see aeron-archive/src/main/c/CMakeLists.txt
+    set(ARCHIVE_CODEC_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/aeron-archive/src/main/c/sbe")
+    set(ARCHIVE_C_CODEC_TARGET_DIR "${ARCHIVE_CODEC_TARGET_DIR}/c")
     set(ARCHIVE_CODEC_SCHEMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/aeron-archive/src/main/resources/archive")
     set(ARCHIVE_CODEC_WORKING_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_subdirectory(${AERON_ARCHIVE_WRAPPER_SOURCE_PATH})
     add_subdirectory(${AERON_C_ARCHIVE_SOURCE_PATH})
-    set(AERON_ALL_JAR "${CMAKE_CURRENT_SOURCE_DIR}/aeron-all/build/libs/aeron-all-${AERON_VERSION_TXT}.jar")
+    if (AERON_TESTS)
+        set(AERON_ALL_JAR "${CMAKE_CURRENT_SOURCE_DIR}/aeron-all/build/libs/aeron-all-${AERON_VERSION_TXT}.jar")
 
-    file(GLOB_RECURSE AERON_ALL_SOURCES
-        "${CMAKE_CURRENT_SOURCE_DIR}}/aeron-archive/src/main/java/*.java")
+        file(GLOB_RECURSE AERON_ALL_SOURCES
+            "${CMAKE_CURRENT_SOURCE_DIR}}/aeron-archive/src/main/java/*.java")
 
-    add_custom_command(OUTPUT ${AERON_ALL_JAR}
-        COMMAND ${CMAKE_COMMAND}
-                -E env
-                JAVA_HOME=${JAVA_HOME}
-                BUILD_JAVA_HOME=${BUILD_JAVA_HOME}
-                BUILD_JAVA_VERSION=${BUILD_JAVA_VERSION}
-                ${GRADLE_WRAPPER}
-                :aeron-all:clean
-                :aeron-all:assemble
-                --exclude-task  javadoc
-                --exclude-task  check
-                --no-daemon
-                --console=plain
-                --quiet
-        DEPENDS ${AERON_ALL_SOURCES}
-        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-        COMMENT "Generating aeron-all jar"
-        VERBATIM)
+        add_custom_command(OUTPUT ${AERON_ALL_JAR}
+            COMMAND ${CMAKE_COMMAND}
+                    -E env
+                    JAVA_HOME=${JAVA_HOME}
+                    BUILD_JAVA_HOME=${BUILD_JAVA_HOME}
+                    BUILD_JAVA_VERSION=${BUILD_JAVA_VERSION}
+                    ${GRADLE_WRAPPER}
+                    :aeron-all:clean
+                    :aeron-all:assemble
+                    --exclude-task  javadoc
+                    --exclude-task  check
+                    --no-daemon
+                    --console=plain
+                    --quiet
+            DEPENDS ${AERON_ALL_SOURCES}
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            COMMENT "Generating aeron-all jar"
+            VERBATIM)
 
-    add_custom_target(aeron-all-jar
-        DEPENDS ${AERON_ALL_JAR})
+        add_custom_target(aeron-all-jar
+            DEPENDS ${AERON_ALL_JAR})
+    endif ()
 
     if (AERON_TESTS)
         add_subdirectory(${AERON_C_ARCHIVE_TEST_PATH})

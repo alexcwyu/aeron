@@ -90,6 +90,10 @@ void aeron_archive_context_idle(aeron_archive_context_t *ctx);
 
 void aeron_archive_context_invoke_aeron_client(aeron_archive_context_t *ctx);
 
+void aeron_archive_context_invoke_error_handler_n(
+    aeron_archive_context_t *ctx, int64_t correlation_id, int32_t error_code,
+    const char *error_message, size_t error_message_length);
+
 void aeron_archive_context_invoke_error_handler(
     aeron_archive_context_t *ctx, int64_t correlation_id, int32_t error_code, const char *error_message);
 

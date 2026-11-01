@@ -167,6 +167,7 @@ int aeron_format_size64(uint64_t value, char *buffer, size_t buffer_size)
     return rc;
 }
 
+/* DEV-701: a malformed or unknown duration suffix is an error */
 int aeron_parse_duration_ns(const char *str, uint64_t *result)
 {
     if (NULL == str)
@@ -213,7 +214,7 @@ int aeron_parse_duration_ns(const char *str, uint64_t *result)
 
             case 'm':
             case 'M':
-                if ('s' != *(end + 1) && 'S' != *(end + 1) && '\0' != *(end + 2))
+                if (('s' != *(end + 1) && 'S' != *(end + 1)) || '\0' != *(end + 2))
                 {
                     return -1;
                 }
@@ -230,7 +231,7 @@ int aeron_parse_duration_ns(const char *str, uint64_t *result)
 
             case 'u':
             case 'U':
-                if ('s' != *(end + 1) && 'S' != *(end + 1) && '\0' != *(end + 2))
+                if (('s' != *(end + 1) && 'S' != *(end + 1)) || '\0' != *(end + 2))
                 {
                     return -1;
                 }
@@ -247,7 +248,7 @@ int aeron_parse_duration_ns(const char *str, uint64_t *result)
 
             case 'n':
             case 'N':
-                if ('s' != *(end + 1) && 'S' != *(end + 1) && '\0' != *(end + 2))
+                if (('s' != *(end + 1) && 'S' != *(end + 1)) || '\0' != *(end + 2))
                 {
                     return -1;
                 }
@@ -456,9 +457,10 @@ int aeron_address_split(const char *address_str, aeron_parsed_address_t *parsed_
     return 0;
 }
 
+/* DEV-701: rejects an empty prefix or port, stray braces and misordered parts */
 int aeron_interface_split(const char *interface_str, aeron_parsed_interface_t *parsed_interface)
 {
-    if (NULL == interface_str || '\0' == *interface_str)
+    if (NULL == interface_str || NULL == parsed_interface || '\0' == *interface_str)
     {
         AERON_SET_ERR(EINVAL, "%s", "no interface value");
         return -1;
@@ -495,14 +497,22 @@ int aeron_interface_split(const char *interface_str, aeron_parsed_interface_t *p
             percent_index = i;
         }
 
+        if (INT_MAX == i)
+        {
+            AERON_SET_ERR(EINVAL, "%s", "interface value too long");
+            return -1;
+        }
         ++i;
         c = *(interface_str + i);
     }
 
     bool is_ipv6 = false;
-    if (l_brace_index > 0 || r_brace_index > 0)
+    if (l_brace_index >= 0 || r_brace_index >= 0)
     {
-        if (l_brace_index < 0 || r_brace_index < 0 || r_brace_index < l_brace_index)
+        if (0 != l_brace_index || r_brace_index <= l_brace_index + 1 ||
+            (slash_index >= 0 && slash_index < r_brace_index) ||
+            (r_brace_index + 1 < i && ':' != interface_str[r_brace_index + 1] &&
+                '/' != interface_str[r_brace_index + 1]))
         {
             AERON_SET_ERR(EINVAL, "host address invalid: %s", interface_str);
             return -1;
@@ -519,7 +529,7 @@ int aeron_interface_split(const char *interface_str, aeron_parsed_interface_t *p
     *parsed_interface->prefix = '\0';
     if (slash_index >= 0)
     {
-        int length = i - slash_index;
+        int length = i - slash_index - 1;
         if (length <= 0)
         {
             AERON_SET_ERR(EINVAL, "subnet prefix invalid: %s", interface_str);
@@ -548,7 +558,7 @@ int aeron_interface_split(const char *interface_str, aeron_parsed_interface_t *p
         int port_begin = colon_index + 1;
         int length = slash_index > 0 ? slash_index - port_begin : i - port_begin;
 
-        if (length >= AERON_MAX_PORT_LENGTH)
+        if (length <= 0 || length >= AERON_MAX_PORT_LENGTH)
         {
             AERON_SET_ERR(EINVAL, "port invalid: %s", interface_str);
             return -1;
@@ -580,10 +590,10 @@ int aeron_interface_split(const char *interface_str, aeron_parsed_interface_t *p
     const char *host = is_ipv6 ? interface_str + 1 : interface_str;
     if (is_ipv6)
     {
-        length =  is_scoped ? length -1 : length - 2;
+        length = is_scoped ? percent_index - 1 : r_brace_index - 1;
     }
 
-    if (length >= AERON_MAX_HOST_LENGTH)
+    if (length < 0 || (is_ipv6 && 0 == length) || length >= AERON_MAX_HOST_LENGTH)
     {
         AERON_SET_ERR(EINVAL, "host address invalid: %s", interface_str);
         return -1;

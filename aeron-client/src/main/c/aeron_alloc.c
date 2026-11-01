@@ -36,8 +36,31 @@
 #include "util/aeron_error.h"
 #include "aeron_alloc.h"
 
+/* DEV-695: allocation failure injection is compiled in only for the native failure tests */
+#if defined(AERON_TEST_ALLOC_FAILURES)
+#if defined(AERON_COMPILER_MSVC)
+static __declspec(thread) int64_t aeron_allocation_failure_countdown = -1;
+#else
+static _Thread_local int64_t aeron_allocation_failure_countdown = -1;
+#endif
+void aeron_alloc_fail_after(int64_t count)
+{
+    aeron_allocation_failure_countdown = count;
+}
+#endif
+
 int aeron_alloc(void **ptr, size_t size)
 {
+#if defined(AERON_TEST_ALLOC_FAILURES)
+    if (0 == aeron_allocation_failure_countdown)
+    {
+        aeron_allocation_failure_countdown = -1;
+        *ptr = NULL;
+        AERON_SET_ERR(ENOMEM, "%s", "injected allocation failure");
+        return -1;
+    }
+    if (aeron_allocation_failure_countdown > 0) { --aeron_allocation_failure_countdown; }
+#endif
     void *bytes = malloc(size);
     if (NULL == bytes)
     {
@@ -92,6 +115,18 @@ int aeron_reallocf(void **ptr, size_t size)
         *ptr = NULL;
         return 0;
     }
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+    if (0 == aeron_allocation_failure_countdown)
+    {
+        aeron_allocation_failure_countdown = -1;
+        aeron_free(*ptr);
+        *ptr = NULL;
+        AERON_SET_ERR(ENOMEM, "%s", "injected re-allocation failure");
+        return -1;
+    }
+    if (aeron_allocation_failure_countdown > 0) { --aeron_allocation_failure_countdown; }
+#endif
 
 #ifdef HAVE_REALLOCF
     if (NULL == (*ptr = reallocf(*ptr, size)))

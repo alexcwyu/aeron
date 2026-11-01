@@ -50,7 +50,7 @@ def toolchainLauncher = javaToolchains.launcherFor {
 
 def aeronGroup = 'io.aeron'
 def aeronVersion = file('version.txt').text.trim()
-def gitCommitHash = io.aeron.build.GithubUtil.currentGitHash("${projectDir}")
+def gitCommitHash = file("native-source-identity.txt").text.trim()
 
 def getConfigProperty(final String projectPropertyName, final String envVarName) {
     String value = project.findProperty(projectPropertyName)

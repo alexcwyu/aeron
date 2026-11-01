@@ -225,6 +225,24 @@ static int32_t aeron_client_conductor_try_claim_driver_command(
     return offset;
 }
 
+/* DEV-719: saturate like Java's TimeUnit.toNanos so a very large driver timeout cannot wrap into an expired deadline. */
+static uint64_t aeron_client_conductor_timeout_ns(uint64_t timeout_ms)
+{
+    return timeout_ms > (uint64_t)INT64_MAX / 1000000u ? (uint64_t)INT64_MAX : timeout_ms * 1000000u;
+}
+
+static int64_t aeron_client_conductor_deadline_ns(int64_t now_ns, uint64_t timeout_ns)
+{
+    /* DEV-719: saturate the duration, not the absolute clock; preserve the interval across signed wrap. */
+    return (int64_t)((uint64_t)now_ns + timeout_ns);
+}
+
+static bool aeron_client_conductor_interval_elapsed(int64_t now_ns, int64_t start_ns, uint64_t timeout_ns, bool inclusive)
+{
+    const uint64_t elapsed = (uint64_t)now_ns - (uint64_t)start_ns;
+    return elapsed <= (uint64_t)INT64_MAX && (inclusive ? elapsed >= timeout_ns : elapsed > timeout_ns);
+}
+
 static int32_t aeron_client_conductor_add_registering_resource(
     aeron_client_conductor_t *conductor, aeron_client_registering_resource_t *resource)
 {
@@ -236,6 +254,12 @@ static int32_t aeron_client_conductor_add_registering_resource(
         AERON_APPEND_ERR("%s", "failed to add entry to registering_resources array");
         const char *err_msg = aeron_errmsg();
         aeron_client_conductor_registering_resource_set_error_message(resource, AERON_ERROR_CODE_GENERIC_ERROR, strlen(err_msg), err_msg);
+        if (AERON_CLIENT_MANAGED_RESOURCE_TYPE_SUBSCRIPTION == resource->type ||
+            AERON_CLIENT_MANAGED_RESOURCE_TYPE_EXCLUSIVE_PUBLICATION == resource->type)
+        {
+            resource->unlisted_next = conductor->unlisted_resources;
+            conductor->unlisted_resources = resource;
+        }
         AERON_SET_RELEASE(resource->registration_status, AERON_CLIENT_REGISTRATION_STATUS_ERRORED);
         return -1;
     }
@@ -243,7 +267,8 @@ static int32_t aeron_client_conductor_add_registering_resource(
     size_t index = conductor->registering_resources.length;
     conductor->registering_resources.array[index].resource = resource;
     conductor->registering_resources.length++;
-    resource->registration_deadline_ns = (int64_t)(conductor->nano_clock() + conductor->driver_timeout_ns);
+    resource->registration_deadline_ns =
+        aeron_client_conductor_deadline_ns(conductor->nano_clock(), conductor->driver_timeout_ns);
 
     return 0;
 }
@@ -298,6 +323,33 @@ static void aeron_client_conductor_async_resource_free(aeron_client_registering_
     }
 }
 
+/* DEV-728: a timed-out handler command must never retain the caller's stack or install its expired callback. */
+enum aeron_owned_handler_state
+{
+    AERON_HANDLER_PENDING, AERON_HANDLER_RUNNING, AERON_HANDLER_COMPLETED, AERON_HANDLER_ABANDONED
+};
+
+typedef struct aeron_owned_handler_cmd_stct
+{
+    aeron_client_handler_cmd_t command;
+    volatile int32_t references;
+    volatile int32_t state;
+    int result;
+}
+aeron_owned_handler_cmd_t;
+
+static int aeron_client_conductor_on_owned_handler(void *clientd, void *item);
+
+static void aeron_client_conductor_release_owned_handler(aeron_owned_handler_cmd_t *owned)
+{
+    int32_t previous;
+    AERON_GET_AND_ADD_INT32(previous, owned->references, -1);
+    if (1 == previous)
+    {
+        aeron_free(owned);
+    }
+}
+
 static void aeron_client_conductor_drain_pending_cmd_on_close(
     int32_t type, const void *ptr, size_t length, void *clientd)
 {
@@ -314,7 +366,13 @@ static void aeron_client_conductor_drain_pending_cmd_on_close(
     else
     {
         aeron_client_command_base_t *cmd = (aeron_client_command_base_t *)(*(uintptr_t*)ptr);
-        if (conductor == cmd->item) // async `add` commands
+        if (aeron_client_conductor_on_owned_handler == cmd->func)
+        {
+            aeron_owned_handler_cmd_t *owned = (aeron_owned_handler_cmd_t *)cmd;
+            aeron_cas_int32(&owned->state, AERON_HANDLER_PENDING, AERON_HANDLER_ABANDONED);
+            aeron_client_conductor_release_owned_handler(owned);
+        }
+        else if (conductor == cmd->item) // async `add` commands
         {
             aeron_client_conductor_async_resource_free((aeron_client_registering_resource_t *)cmd);
         }
@@ -490,19 +548,23 @@ static int aeron_client_conductor_on_publication_ready(
                     response->registration_id,
                     response->correlation_id) < 0)
                 {
+                    aeron_client_conductor_release_log_buffer(conductor, log_buffer);
+                    aeron_client_conductor_on_publication_ready_error(conductor, resource, i, last_index);
+                    return -1;
+                }
+
+                if (aeron_int64_to_ptr_hash_map_put(
+                    &conductor->resource_by_id_map, resource->registration_id, publication) < 0)
+                {
+                    publication->channel = NULL;
+                    aeron_exclusive_publication_delete(publication);
+                    aeron_client_conductor_release_log_buffer(conductor, log_buffer);
                     aeron_client_conductor_on_publication_ready_error(conductor, resource, i, last_index);
                     return -1;
                 }
 
                 resource->uri = NULL;
                 resource->resource.exclusive_publication = publication;
-
-                if (aeron_int64_to_ptr_hash_map_put(
-                    &conductor->resource_by_id_map, resource->registration_id, publication) < 0)
-                {
-                    aeron_client_conductor_on_publication_ready_error(conductor, resource, i, last_index);
-                    return -1;
-                }
             }
             else
             {
@@ -526,19 +588,23 @@ static int aeron_client_conductor_on_publication_ready(
                     response->registration_id,
                     response->correlation_id) < 0)
                 {
+                    aeron_client_conductor_release_log_buffer(conductor, log_buffer);
+                    aeron_client_conductor_on_publication_ready_error(conductor, resource, i, last_index);
+                    return -1;
+                }
+
+                if (aeron_int64_to_ptr_hash_map_put(
+                    &conductor->resource_by_id_map, resource->registration_id, publication) < 0)
+                {
+                    publication->channel = NULL;
+                    aeron_publication_delete(publication);
+                    aeron_client_conductor_release_log_buffer(conductor, log_buffer);
                     aeron_client_conductor_on_publication_ready_error(conductor, resource, i, last_index);
                     return -1;
                 }
 
                 resource->uri = NULL;
                 resource->resource.publication = publication;
-
-                if (aeron_int64_to_ptr_hash_map_put(
-                    &conductor->resource_by_id_map, resource->registration_id, publication) < 0)
-                {
-                    aeron_client_conductor_on_publication_ready_error(conductor, resource, i, last_index);
-                    return -1;
-                }
             }
 
             AERON_SET_RELEASE(resource->registration_status, AERON_CLIENT_REGISTRATION_STATUS_REGISTERED);
@@ -642,6 +708,8 @@ static int aeron_client_conductor_on_subscription_ready(
             if (aeron_int64_to_ptr_hash_map_put(
                 &conductor->resource_by_id_map, resource->registration_id, subscription) < 0)
             {
+                subscription->channel = NULL;
+                aeron_subscription_delete(subscription);
                 aeron_client_conductor_on_subscription_ready_error(conductor, resource, i, last_index);
                 return -1;
             }
@@ -724,6 +792,7 @@ static int aeron_client_conductor_on_available_image(
             source_identity_str,
             (size_t)source_identity_length) < 0)
         {
+            aeron_client_conductor_release_log_buffer(conductor, log_buffer);
             return -1;
         }
 
@@ -733,11 +802,17 @@ static int aeron_client_conductor_on_available_image(
             sizeof(aeron_image_key_t),
             image) < 0)
         {
+            aeron_image_delete(image);
+            aeron_client_conductor_release_log_buffer(conductor, log_buffer);
             return -1;
         }
 
         if (aeron_client_conductor_subscription_add_image(subscription, image) < 0)
         {
+            aeron_array_to_ptr_hash_map_remove(
+                &conductor->image_by_key_map, (const uint8_t *)&image->key, sizeof(aeron_image_key_t));
+            aeron_image_delete(image);
+            aeron_client_conductor_release_log_buffer(conductor, log_buffer);
             return -1;
         }
 
@@ -875,6 +950,7 @@ static int aeron_client_conductor_on_counter_ready(aeron_client_conductor_t *con
             if (aeron_int64_to_ptr_hash_map_put(
                 &conductor->resource_by_id_map, resource->registration_id, counter) < 0)
             {
+                aeron_counter_delete(counter);
                 aeron_client_conductor_on_counter_ready_error(conductor, resource);
                 return -1;
             }
@@ -938,6 +1014,7 @@ static int aeron_client_conductor_on_static_counter(aeron_client_conductor_t *co
             if (aeron_int64_to_ptr_hash_map_put(
                 &conductor->resource_by_id_map, resource->registration_id, counter) < 0)
             {
+                aeron_counter_delete(counter);
                 const char* err = "failed to add static counter";
                 aeron_client_conductor_on_resource_registration_error(
                     resource, AERON_ERROR_CODE_GENERIC_ERROR, strlen(err), err);
@@ -1296,7 +1373,8 @@ static void aeron_client_conductor_force_close_resources(aeron_client_conductor_
 
 static int aeron_client_conductor_check_liveness(aeron_client_conductor_t *conductor, int64_t now_ns)
 {
-    if (now_ns > (conductor->time_of_last_keepalive_ns + (int64_t)conductor->keepalive_interval_ns))
+    if (aeron_client_conductor_interval_elapsed(now_ns, conductor->time_of_last_keepalive_ns,
+        conductor->keepalive_interval_ns, false))
     {
         const int64_t last_keepalive_ms = aeron_mpsc_rb_consumer_heartbeat_time_value(&conductor->to_driver_buffer);
         const int64_t now_ms = conductor->epoch_clock();
@@ -1312,7 +1390,9 @@ static int aeron_client_conductor_check_liveness(aeron_client_conductor_t *condu
             return -1;
         }
 
-        if (now_ms > (last_keepalive_ms + (int64_t)conductor->driver_timeout_ms))
+        /* DEV-717: a backwards epoch is not a positive age; signed clock wrap remains representable. */
+        const uint64_t driver_age_ms = (uint64_t)now_ms - (uint64_t)last_keepalive_ms;
+        if (driver_age_ms <= INT64_MAX && driver_age_ms > conductor->driver_timeout_ms)
         {
             conductor->is_terminating = true;
             aeron_client_conductor_force_close_resources(conductor);
@@ -1321,7 +1401,7 @@ static int aeron_client_conductor_check_liveness(aeron_client_conductor_t *condu
             snprintf(
                 buffer, sizeof(buffer) - 1,
                 "MediaDriver keepalive: age=%" PRId64 "ms > timeout=%" PRId64 "ms",
-                (int64_t)(now_ms - last_keepalive_ms),
+                (int64_t)driver_age_ms,
                 (int64_t)conductor->driver_timeout_ms);
             conductor->error_handler(conductor->error_handler_clientd, AERON_CLIENT_ERROR_DRIVER_TIMEOUT, buffer);
             return -1;
@@ -1440,6 +1520,35 @@ static int aeron_client_conductor_check_lingering_resources(aeron_client_conduct
     return work_count;
 }
 
+static bool aeron_client_conductor_try_abandon_archive_resource(
+    aeron_client_conductor_t *conductor, aeron_client_registering_resource_t *resource);
+
+/* DEV-697: the conductor frees abandoned owners whose registration was never listed or sent to the driver */
+static int aeron_client_conductor_check_unlisted_resources(aeron_client_conductor_t *conductor)
+{
+    int work_count = 0;
+    aeron_client_registering_resource_t **link = &conductor->unlisted_resources;
+    while (NULL != *link)
+    {
+        aeron_client_registering_resource_t *resource = *link;
+        bool abandoned;
+        aeron_client_registration_status_t status;
+        AERON_GET_ACQUIRE(abandoned, resource->archive_abandoned);
+        AERON_GET_ACQUIRE(status, resource->registration_status);
+        if (abandoned || AERON_CLIENT_REGISTRATION_STATUS_POLL_COMPLETED == status)
+        {
+            *link = resource->unlisted_next;
+            aeron_client_conductor_async_resource_free(resource);
+            work_count++;
+        }
+        else
+        {
+            link = &resource->unlisted_next;
+        }
+    }
+    return work_count;
+}
+
 static int aeron_client_conductor_check_registering_resources(aeron_client_conductor_t *conductor, int64_t now_ns)
 {
     int work_count = 0;
@@ -1448,13 +1557,23 @@ static int aeron_client_conductor_check_registering_resources(aeron_client_condu
         aeron_client_registering_resource_t *resource = conductor->registering_resources.array[index].resource;
         aeron_client_registration_status_t status;
         AERON_GET_ACQUIRE(status, resource->registration_status);
+        bool abandoned;
+        AERON_GET_ACQUIRE(abandoned, resource->archive_abandoned);
 
-        if (AERON_CLIENT_REGISTRATION_STATUS_AWAITING == status && now_ns > resource->registration_deadline_ns)
+        if (abandoned && !aeron_client_conductor_try_abandon_archive_resource(conductor, resource))
+        {
+            continue;
+        }
+
+        if (!abandoned && AERON_CLIENT_REGISTRATION_STATUS_AWAITING == status &&
+            aeron_client_conductor_interval_elapsed(now_ns,
+                (int64_t)((uint64_t)resource->registration_deadline_ns - conductor->driver_timeout_ns),
+                conductor->driver_timeout_ns, false))
         {
             AERON_SET_RELEASE(resource->registration_status, AERON_CLIENT_REGISTRATION_STATUS_TIMED_OUT);
             work_count++;
         }
-        else if (AERON_CLIENT_REGISTRATION_STATUS_POLL_COMPLETED == status)
+        else if (abandoned || AERON_CLIENT_REGISTRATION_STATUS_POLL_COMPLETED == status)
         {
             aeron_array_fast_unordered_remove(
                 (uint8_t*)conductor->registering_resources.array,
@@ -1622,6 +1741,59 @@ static int aeron_client_conductor_on_cmd_close_subscription(void *clientd, void 
         (aeron_client_conductor_t *)clientd, (aeron_subscription_t *)item, aeron_int64_to_ptr_hash_map_remove);
 }
 
+static void *aeron_client_conductor_already_removed_resource(aeron_int64_to_ptr_hash_map_t *map, int64_t id)
+{
+    (void)map;
+    (void)id;
+    return NULL;
+}
+
+/* DEV-697: an abandoned owner sends its driver remove when the ring has room and is retained until then */
+static bool aeron_client_conductor_try_abandon_archive_resource(
+    aeron_client_conductor_t *conductor, aeron_client_registering_resource_t *resource)
+{
+    if (resource->driver_command_sent)
+    {
+        const bool subscription = AERON_CLIENT_MANAGED_RESOURCE_TYPE_SUBSCRIPTION == resource->type;
+        const int32_t type = subscription ? AERON_COMMAND_REMOVE_SUBSCRIPTION : AERON_COMMAND_REMOVE_PUBLICATION;
+        const size_t length = subscription ?
+            sizeof(aeron_remove_subscription_command_t) : sizeof(aeron_remove_publication_command_t);
+        const int32_t offset = aeron_mpsc_rb_try_claim(&conductor->to_driver_buffer, type, length);
+        if (offset < 0)
+        {
+            return false;
+        }
+
+        uint8_t *ptr = conductor->to_driver_buffer.buffer + offset;
+        aeron_remove_subscription_command_t *command = (aeron_remove_subscription_command_t *)ptr;
+        command->correlated.client_id = conductor->client_id;
+        command->correlated.correlation_id = aeron_mpsc_rb_next_correlation_id(&conductor->to_driver_buffer);
+        command->registration_id = resource->registration_id;
+        if (!subscription)
+        {
+            ((aeron_remove_publication_command_t *)ptr)->flags = 0;
+        }
+        aeron_mpsc_rb_commit(&conductor->to_driver_buffer, offset);
+    }
+
+    aeron_client_command_base_t *registered = aeron_int64_to_ptr_hash_map_remove(
+        &conductor->resource_by_id_map, resource->registration_id);
+    if (NULL != registered)
+    {
+        if (AERON_CLIENT_MANAGED_RESOURCE_TYPE_SUBSCRIPTION == resource->type)
+        {
+            aeron_client_conductor_close_subscription(
+                conductor, (aeron_subscription_t *)registered, aeron_client_conductor_already_removed_resource);
+        }
+        else
+        {
+            aeron_client_conductor_close_exclusive_publication(
+                conductor, (aeron_exclusive_publication_t *)registered, aeron_client_conductor_already_removed_resource);
+        }
+    }
+    return true;
+}
+
 static int aeron_client_conductor_close_counter(
     aeron_client_conductor_t *conductor, aeron_counter_t *counter, resource_lookup_func_t lookup_func)
 {
@@ -1725,9 +1897,11 @@ static int aeron_client_conductor_on_check_timeouts(aeron_client_conductor_t *co
     int work_count = 0, result = 0;
     const int64_t now_ns = conductor->nano_clock();
 
-    if (now_ns > (conductor->time_of_last_service_ns + (int64_t)conductor->idle_sleep_duration_ns))
+    if (aeron_client_conductor_interval_elapsed(now_ns, conductor->time_of_last_service_ns,
+        conductor->idle_sleep_duration_ns, false))
     {
-        if (now_ns > (conductor->time_of_last_service_ns + (int64_t)conductor->inter_service_timeout_ns))
+        if (aeron_client_conductor_interval_elapsed(now_ns, conductor->time_of_last_service_ns,
+            conductor->inter_service_timeout_ns, false))
         {
             conductor->is_terminating = true;
             aeron_client_conductor_force_close_resources(conductor);
@@ -1736,7 +1910,7 @@ static int aeron_client_conductor_on_check_timeouts(aeron_client_conductor_t *co
             snprintf(buffer, sizeof(buffer) - 1,
                 "service interval exceeded in ns: timeout=%" PRId64 ", interval=%" PRId64,
                 (int64_t)conductor->inter_service_timeout_ns,
-                (int64_t)(now_ns - conductor->time_of_last_service_ns));
+                (int64_t)((uint64_t)now_ns - (uint64_t)conductor->time_of_last_service_ns));
             conductor->error_handler(
                 conductor->error_handler_clientd, AERON_CLIENT_ERROR_CONDUCTOR_SERVICE_TIMEOUT, buffer);
             return -1;
@@ -1761,6 +1935,8 @@ static int aeron_client_conductor_on_check_timeouts(aeron_client_conductor_t *co
             return -1;
         }
         work_count += result;
+
+        work_count += aeron_client_conductor_check_unlisted_resources(conductor);
 
         if ((result = aeron_client_conductor_check_resources_pending_close_action(conductor)) < 0)
         {
@@ -1835,8 +2011,14 @@ static void aeron_client_conductor_delete_resource(void *clientd, int64_t key, v
         }
 
         case AERON_CLIENT_MANAGED_RESOURCE_TYPE_COUNTER:
+        case AERON_CLIENT_MANAGED_RESOURCE_TYPE_STATIC_COUNTER:
         {
             aeron_counter_t *counter = (aeron_counter_t *)base;
+            /* DEV-040: Final teardown owns closed static handles; live static handles remain caller-owned. */
+            if (AERON_CLIENT_MANAGED_RESOURCE_TYPE_STATIC_COUNTER == base->type && !aeron_counter_is_closed(counter))
+            {
+                break;
+            }
             aeron_notification_t on_close_complete = counter->on_close_complete;
             void *on_close_complete_clientd = counter->on_close_complete_clientd;
 
@@ -1853,7 +2035,6 @@ static void aeron_client_conductor_delete_resource(void *clientd, int64_t key, v
             aeron_image_delete((aeron_image_t *)value);
             break;
 
-        case AERON_CLIENT_MANAGED_RESOURCE_TYPE_STATIC_COUNTER:
         case AERON_CLIENT_MANAGED_RESOURCE_TYPE_LOG_BUFFER:
         case AERON_CLIENT_MANAGED_RESOURCE_TYPE_DESTINATION:
         case AERON_CLIENT_MANAGED_RESOURCE_TYPE_NEXT_AVAILABLE_SESSION_ID:
@@ -1936,6 +2117,14 @@ static int aeron_client_conductor_on_cmd_add_exclusive_publication(void *clientd
     aeron_client_conductor_t *conductor = (aeron_client_conductor_t *)clientd;
     aeron_async_add_exclusive_publication_t *async = (aeron_async_add_exclusive_publication_t *)item;
 
+    bool abandoned;
+    AERON_GET_ACQUIRE(abandoned, async->archive_abandoned);
+    if (abandoned)
+    {
+        aeron_client_conductor_async_resource_free(async);
+        return 0;
+    }
+
     if (aeron_client_conductor_add_registering_resource(conductor, async) < 0)
     {
         AERON_APPEND_ERR("%s", "");
@@ -1961,6 +2150,7 @@ static int aeron_client_conductor_on_cmd_add_exclusive_publication(void *clientd
     command->channel_length = async->uri_length;
     memcpy(ptr + sizeof(aeron_publication_command_t), async->uri, (size_t)async->uri_length);
 
+    async->driver_command_sent = true;
     aeron_mpsc_rb_commit(&conductor->to_driver_buffer, offset);
 
     return 0;
@@ -1970,6 +2160,14 @@ static int aeron_client_conductor_on_cmd_add_subscription(void *clientd, void *i
 {
     aeron_client_conductor_t *conductor = (aeron_client_conductor_t *)clientd;
     aeron_async_add_subscription_t *async = (aeron_async_add_subscription_t *)item;
+
+    bool abandoned;
+    AERON_GET_ACQUIRE(abandoned, async->archive_abandoned);
+    if (abandoned)
+    {
+        aeron_client_conductor_async_resource_free(async);
+        return 0;
+    }
 
     if (aeron_client_conductor_add_registering_resource(
         conductor, async) < 0)
@@ -1997,6 +2195,7 @@ static int aeron_client_conductor_on_cmd_add_subscription(void *clientd, void *i
     command->channel_length = async->uri_length;
     memcpy(ptr + sizeof(aeron_subscription_command_t), async->uri, (size_t)async->uri_length);
 
+    async->driver_command_sent = true;
     aeron_mpsc_rb_commit(&conductor->to_driver_buffer, offset);
 
     return 0;
@@ -2247,23 +2446,17 @@ static int aeron_client_conductor_async_destination(
     cmd->uri = uri_copy;
     cmd->uri_length = (int32_t)uri_length;
     cmd->registration_id = aeron_mpsc_rb_next_correlation_id(&conductor->to_driver_buffer);
+    cmd->archive_abandoned = false;
+    cmd->driver_command_sent = false;
+    cmd->unlisted_next = NULL;
     cmd->registration_status = AERON_CLIENT_REGISTRATION_STATUS_AWAITING;
     cmd->type = AERON_CLIENT_MANAGED_RESOURCE_TYPE_DESTINATION;
 
-    if (conductor->invoker_mode)
+    if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
     {
-        if (destination_func(conductor, cmd) < 0)
-        {
-            goto error;
-        }
+        goto error;
     }
-    else
-    {
-        if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
-        {
-            goto error;
-        }
-    }
+
     *async = cmd;
 
     return 0;
@@ -2297,23 +2490,17 @@ static int aeron_client_conductor_async_destination_by_id(
     cmd->error_message_length = 0;
     cmd->destination_registration_id = destination_registration_id;
     cmd->registration_id = aeron_mpsc_rb_next_correlation_id(&conductor->to_driver_buffer);
+    cmd->archive_abandoned = false;
+    cmd->driver_command_sent = false;
+    cmd->unlisted_next = NULL;
     cmd->registration_status = AERON_CLIENT_REGISTRATION_STATUS_AWAITING;
     cmd->type = AERON_CLIENT_MANAGED_RESOURCE_TYPE_DESTINATION;
 
-    if (conductor->invoker_mode)
+    if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
     {
-        if (destination_func(conductor, cmd) < 0)
-        {
-            goto error;
-        }
+        goto error;
     }
-    else
-    {
-        if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
-        {
-            goto error;
-        }
-    }
+
 
     *async = cmd;
     return 0;
@@ -2518,6 +2705,20 @@ static int aeron_client_conductor_on_cmd_handler(void *clientd, void *item)
     return result;
 }
 
+static int aeron_client_conductor_on_owned_handler(void *clientd, void *item)
+{
+    aeron_owned_handler_cmd_t *owned = item;
+    int result = 0;
+    if (aeron_cas_int32(&owned->state, AERON_HANDLER_PENDING, AERON_HANDLER_RUNNING))
+    {
+        result = aeron_client_conductor_on_cmd_handler(clientd, &owned->command);
+        owned->result = result;
+        AERON_SET_RELEASE(owned->state, AERON_HANDLER_COMPLETED);
+    }
+    aeron_client_conductor_release_owned_handler(owned);
+    return result;
+}
+
 int aeron_client_conductor_init(aeron_client_conductor_t *conductor, aeron_context_t *context)
 {
     aeron_cnc_metadata_t *metadata = (aeron_cnc_metadata_t *)context->cnc_map.addr;
@@ -2638,6 +2839,7 @@ int aeron_client_conductor_init(aeron_client_conductor_t *conductor, aeron_conte
     conductor->registering_resources.array = NULL;
     conductor->registering_resources.capacity = 0;
     conductor->registering_resources.length = 0;
+    conductor->unlisted_resources = NULL;
 
     conductor->lingering_resources.array = NULL;
     conductor->lingering_resources.capacity = 0;
@@ -2666,7 +2868,7 @@ int aeron_client_conductor_init(aeron_client_conductor_t *conductor, aeron_conte
     conductor->on_new_subscription_clientd = context->on_new_subscription_clientd;
 
     conductor->driver_timeout_ms = context->driver_timeout_ms;
-    conductor->driver_timeout_ns = context->driver_timeout_ms * 1000000;
+    conductor->driver_timeout_ns = aeron_client_conductor_timeout_ns(context->driver_timeout_ms);
     conductor->inter_service_timeout_ns = (uint64_t)metadata->client_liveness_timeout;
     conductor->keepalive_interval_ns = context->keepalive_interval_ns;
     conductor->resource_linger_duration_ns = context->resource_linger_duration_ns;
@@ -2749,9 +2951,15 @@ void aeron_client_conductor_on_close(aeron_client_conductor_t *conductor)
         aeron_client_conductor_async_resource_free(conductor->registering_resources.array[i].resource);
     }
 
-    /* Free any remove_resource cmds still in the command queue. Every queued remove cmd is
-     * an inline message. The drain runs after resource teardown so on_complete fires after the resource is gone,
-     * matching the ordering in aeron_client_conductor_on_cmd_remove_resource. */
+    while (NULL != conductor->unlisted_resources)
+    {
+        aeron_client_registering_resource_t *resource = conductor->unlisted_resources;
+        conductor->unlisted_resources = resource->unlisted_next;
+        aeron_client_conductor_async_resource_free(resource);
+    }
+
+    /* Drain inline remove-resource completions and pending pointer-based add commands before resource teardown.
+     * Pointer-based close commands leave their registered resources for the teardown below. */
     while (0 < aeron_mpsc_rb_size(conductor->command_rb))
     {
         aeron_mpsc_rb_read(
@@ -2783,6 +2991,7 @@ void aeron_client_conductor_on_close(aeron_client_conductor_t *conductor)
     aeron_free(conductor->close_handlers.array);
 }
 
+// DEV-697: resource commands use the existing MPSC queue so the excluded conductor owns mutation.
 int aeron_client_conductor_async_add_publication(
     aeron_async_add_publication_t **async, aeron_client_conductor_t *conductor, const char *uri, int32_t stream_id)
 {
@@ -2817,23 +3026,17 @@ int aeron_client_conductor_async_add_publication(
     cmd->uri_length = (int32_t)uri_length;
     cmd->stream_id = stream_id;
     cmd->registration_id = aeron_mpsc_rb_next_correlation_id(&conductor->to_driver_buffer);
+    cmd->archive_abandoned = false;
+    cmd->driver_command_sent = false;
+    cmd->unlisted_next = NULL;
     cmd->registration_status = AERON_CLIENT_REGISTRATION_STATUS_AWAITING;
     cmd->type = AERON_CLIENT_MANAGED_RESOURCE_TYPE_PUBLICATION;
 
-    if (conductor->invoker_mode)
+    if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
     {
-        if (aeron_client_conductor_on_cmd_add_publication(conductor, cmd) < 0)
-        {
-            goto error;
-        }
+        goto error;
     }
-    else
-    {
-        if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
-        {
-            goto error;
-        }
-    }
+
     *async = cmd;
 
     return 0;
@@ -2855,10 +3058,7 @@ int aeron_client_conductor_async_close_publication(
     publication->on_close_complete = on_close_complete;
     publication->on_close_complete_clientd = on_close_complete_clientd;
 
-    if (conductor->invoker_mode)
-    {
-        return aeron_client_conductor_on_cmd_close_publication(conductor, publication);
-    }
+
 
     if (aeron_client_conductor_command_rb_offer(conductor->command_rb, publication) < 0)
     {
@@ -2905,23 +3105,17 @@ int aeron_client_conductor_async_add_exclusive_publication(
     cmd->uri_length = (int32_t)uri_length;
     cmd->stream_id = stream_id;
     cmd->registration_id = aeron_mpsc_rb_next_correlation_id(&conductor->to_driver_buffer);
+    cmd->archive_abandoned = false;
+    cmd->driver_command_sent = false;
+    cmd->unlisted_next = NULL;
     cmd->registration_status = AERON_CLIENT_REGISTRATION_STATUS_AWAITING;
     cmd->type = AERON_CLIENT_MANAGED_RESOURCE_TYPE_EXCLUSIVE_PUBLICATION;
 
-    if (conductor->invoker_mode)
+    if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
     {
-        if (aeron_client_conductor_on_cmd_add_exclusive_publication(conductor, cmd) < 0)
-        {
-            goto error;
-        }
+        goto error;
     }
-    else
-    {
-        if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
-        {
-            goto error;
-        }
-    }
+
 
     *async = cmd;
     return 0;
@@ -2943,10 +3137,7 @@ int aeron_client_conductor_async_close_exclusive_publication(
     publication->on_close_complete = on_close_complete;
     publication->on_close_complete_clientd = on_close_complete_clientd;
 
-    if (conductor->invoker_mode)
-    {
-        return aeron_client_conductor_on_cmd_close_exclusive_publication(conductor, publication);
-    }
+
 
     if (aeron_client_conductor_command_rb_offer(conductor->command_rb, publication) < 0)
     {
@@ -3001,23 +3192,17 @@ int aeron_client_conductor_async_add_subscription(
     cmd->on_available_image_clientd = on_available_image_clientd;
     cmd->on_unavailable_image = on_unavailable_image_handler;
     cmd->on_unavailable_image_clientd = on_unavailable_image_clientd;
+    cmd->archive_abandoned = false;
+    cmd->driver_command_sent = false;
+    cmd->unlisted_next = NULL;
     cmd->registration_status = AERON_CLIENT_REGISTRATION_STATUS_AWAITING;
     cmd->type = AERON_CLIENT_MANAGED_RESOURCE_TYPE_SUBSCRIPTION;
 
-    if (conductor->invoker_mode)
+    if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
     {
-        if (aeron_client_conductor_on_cmd_add_subscription(conductor, cmd) < 0)
-        {
-            goto error;
-        }
+        goto error;
     }
-    else
-    {
-        if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
-        {
-            goto error;
-        }
-    }
+
 
     *async = cmd;
     return 0;
@@ -3039,10 +3224,7 @@ int aeron_client_conductor_async_close_subscription(
     subscription->on_close_complete = on_close_complete;
     subscription->on_close_complete_clientd = on_close_complete_clientd;
 
-    if (conductor->invoker_mode)
-    {
-        return aeron_client_conductor_on_cmd_close_subscription(conductor, subscription);
-    }
+
 
     if (aeron_client_conductor_command_rb_offer(conductor->command_rb, subscription) < 0)
     {
@@ -3143,6 +3325,14 @@ static int aeron_client_conductor_on_cmd_remove_resource(void *clientd, void *it
     return result;
 }
 
+void aeron_client_conductor_archive_abandon_resource(aeron_client_registering_resource_t *resource)
+{
+    if (NULL != resource)
+    {
+        AERON_SET_RELEASE(resource->archive_abandoned, true);
+    }
+}
+
 int aeron_client_conductor_async_remove_resource(
     int64_t registration_id,
     aeron_client_managed_resource_type_t type,
@@ -3159,11 +3349,7 @@ int aeron_client_conductor_async_remove_resource(
     cmd.on_complete = on_complete;
     cmd.on_complete_clientd = on_complete_clientd;
 
-    if (conductor->invoker_mode)
-    {
-        /* Synchronous processing — cmd never reaches the queue, so no tag needed. */
-        return aeron_client_conductor_on_cmd_remove_resource(conductor, &cmd);
-    }
+
 
     if (aeron_client_conductor_command_rb_offer_inline(conductor->command_rb, &cmd, sizeof(cmd)) < 0)
     {
@@ -3231,23 +3417,17 @@ int aeron_client_conductor_async_add_counter(
     cmd->counter.label_buffer_length = label_buffer_length;
     cmd->counter.type_id = type_id;
     cmd->registration_id = aeron_mpsc_rb_next_correlation_id(&conductor->to_driver_buffer);
+    cmd->archive_abandoned = false;
+    cmd->driver_command_sent = false;
+    cmd->unlisted_next = NULL;
     cmd->registration_status = AERON_CLIENT_REGISTRATION_STATUS_AWAITING;
     cmd->type = AERON_CLIENT_MANAGED_RESOURCE_TYPE_COUNTER;
 
-    if (conductor->invoker_mode)
+    if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
     {
-        if (aeron_client_conductor_on_cmd_add_counter(conductor, cmd) < 0)
-        {
-            goto error;
-        }
+        goto error;
     }
-    else
-    {
-        if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
-        {
-            goto error;
-        }
-    }
+
 
     *async = cmd;
     return 0;
@@ -3270,10 +3450,7 @@ int aeron_client_conductor_async_close_counter(
     counter->on_close_complete = on_close_complete;
     counter->on_close_complete_clientd = on_close_complete_clientd;
 
-    if (conductor->invoker_mode)
-    {
-        return aeron_client_conductor_on_cmd_close_counter(conductor, counter);
-    }
+
 
     if (aeron_client_conductor_command_rb_offer(conductor->command_rb, counter) < 0)
     {
@@ -3345,23 +3522,17 @@ int aeron_client_conductor_async_add_static_counter(
     cmd->counter.type_id = type_id;
     cmd->counter.registration_id = registration_id;
     cmd->registration_id = aeron_mpsc_rb_next_correlation_id(&conductor->to_driver_buffer);
+    cmd->archive_abandoned = false;
+    cmd->driver_command_sent = false;
+    cmd->unlisted_next = NULL;
     cmd->registration_status = AERON_CLIENT_REGISTRATION_STATUS_AWAITING;
     cmd->type = AERON_CLIENT_MANAGED_RESOURCE_TYPE_STATIC_COUNTER;
 
-    if (conductor->invoker_mode)
+    if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
     {
-        if (aeron_client_conductor_on_cmd_add_static_counter(conductor, cmd) < 0)
-        {
-            goto error;
-        }
+        goto error;
     }
-    else
-    {
-        if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
-        {
-            goto error;
-        }
-    }
+
 
     *async = cmd;
     return 0;
@@ -3506,23 +3677,17 @@ int aeron_client_conductor_async_get_next_available_session_id(
     cmd->error_message_length = 0;
     cmd->stream_id = stream_id;
     cmd->registration_id = aeron_mpsc_rb_next_correlation_id(&conductor->to_driver_buffer);
+    cmd->archive_abandoned = false;
+    cmd->driver_command_sent = false;
+    cmd->unlisted_next = NULL;
     cmd->registration_status = AERON_CLIENT_REGISTRATION_STATUS_AWAITING;
     cmd->type = AERON_CLIENT_MANAGED_RESOURCE_TYPE_NEXT_AVAILABLE_SESSION_ID;
 
-    if (conductor->invoker_mode)
+    if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
     {
-        if (aeron_client_conductor_on_cmd_get_next_available_session_id(conductor, cmd) < 0)
-        {
-            goto error;
-        }
+        goto error;
     }
-    else
-    {
-        if (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
-        {
-            goto error;
-        }
-    }
+
 
     *async = cmd;
 
@@ -3544,11 +3709,24 @@ int aeron_client_conductor_async_handler(aeron_client_conductor_t *conductor, ae
         return aeron_client_conductor_on_cmd_handler(conductor, cmd);
     }
 
-    int64_t deadline_ns = (int64_t)(aeron_nano_clock() + conductor->driver_timeout_ns);
-    while (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
+    aeron_owned_handler_cmd_t *owned = NULL;
+    if (aeron_alloc((void **)&owned, sizeof(*owned)) < 0)
     {
-        if (aeron_nano_clock() >= deadline_ns)
+        AERON_APPEND_ERR("%s", "Unable to allocate owned handler command");
+        return -1;
+    }
+    owned->command = *cmd;
+    owned->command.command_base.func = aeron_client_conductor_on_owned_handler;
+    owned->references = 2;
+    owned->state = AERON_HANDLER_PENDING;
+    owned->result = 0;
+
+    const int64_t start_ns = aeron_nano_clock();
+    while (aeron_client_conductor_command_rb_offer(conductor->command_rb, owned) < 0)
+    {
+        if (aeron_client_conductor_interval_elapsed(aeron_nano_clock(), start_ns, conductor->driver_timeout_ns, true))
         {
+            aeron_free(owned); /* not published, so there is no conductor reference */
             AERON_SET_ERR(ETIMEDOUT, "%s", "time out waiting for client conductor thread to process message");
             return -1;
         }
@@ -3556,21 +3734,39 @@ int aeron_client_conductor_async_handler(aeron_client_conductor_t *conductor, ae
         sched_yield();
     }
 
-    bool processed;
-    AERON_GET_ACQUIRE(processed, cmd->processed);
-    while (!processed)
+    int result;
+    while (true)
     {
-        if (aeron_nano_clock() >= deadline_ns)
+        int32_t state;
+        AERON_GET_ACQUIRE(state, owned->state);
+        if (AERON_HANDLER_COMPLETED == state)
+        {
+            result = owned->result;
+            cmd->processed = true;
+            if (result < 0)
+            {
+                AERON_SET_ERR(EIO, "%s", "client conductor failed to update handlers");
+            }
+            break;
+        }
+        if (AERON_HANDLER_ABANDONED == state)
+        {
+            AERON_SET_ERR(ECANCELED, "%s", "client conductor closed before processing handler command");
+            result = -1;
+            break;
+        }
+        if (aeron_client_conductor_interval_elapsed(aeron_nano_clock(), start_ns, conductor->driver_timeout_ns, true) &&
+            aeron_cas_int32(&owned->state, AERON_HANDLER_PENDING, AERON_HANDLER_ABANDONED))
         {
             AERON_SET_ERR(ETIMEDOUT, "%s", "time out waiting for client conductor thread to process message");
-            return -1;
+            result = -1;
+            break;
         }
-
+        /* A handler update already in progress must complete before its callback owner can be released. */
         sched_yield();
-        AERON_GET_ACQUIRE(processed, cmd->processed);
     }
-
-    return 0;
+    aeron_client_conductor_release_owned_handler(owned);
+    return result;
 }
 
 int aeron_publication_error_values_copy(aeron_publication_error_values_t **dst, aeron_publication_error_values_t *src)
@@ -3769,3 +3965,11 @@ int aeron_client_conductor_async_resource_poll(
 }
 
 extern bool aeron_client_conductor_is_closed(aeron_client_conductor_t *conductor);
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+int aeron_client_conductor_test_reap_archive_abandoned(aeron_client_conductor_t *conductor)
+{
+    return aeron_client_conductor_check_registering_resources(conductor, 0) +
+        aeron_client_conductor_check_unlisted_resources(conductor);
+}
+#endif

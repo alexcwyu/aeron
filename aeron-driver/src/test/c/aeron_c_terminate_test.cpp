@@ -25,6 +25,7 @@ extern "C"
 {
 #include "aeron_client.h"
 #include "aeron_cnc_file_descriptor.h"
+#include "concurrent/aeron_broadcast_descriptor.h"
 #include "util/aeron_error.h"
 #include "util/aeron_fileutil.h"
 }
@@ -176,12 +177,14 @@ TEST_F(TerminateTest, shouldFailIfRingBufferCapacityIsNotAPowerOfTwo)
 
     aeron_mapped_file_t mapped_file = {};
     size_t to_driver_buffer_length = 100 + AERON_RB_TRAILER_LENGTH;
-    mapped_file.length = AERON_CNC_VERSION_AND_META_DATA_LENGTH + to_driver_buffer_length;
+    size_t to_clients_buffer_length = 1024 + AERON_BROADCAST_BUFFER_TRAILER_LENGTH;
+    mapped_file.length = AERON_CNC_VERSION_AND_META_DATA_LENGTH + to_driver_buffer_length + to_clients_buffer_length;
     EXPECT_EQ(0, aeron_map_new_file(&mapped_file, filename, true, AERON_PAGE_MIN_SIZE)) << aeron_errmsg();
 
     auto *metadata = static_cast<aeron_cnc_metadata_t*>(mapped_file.addr);
     metadata->cnc_version = AERON_CNC_VERSION;
     metadata->to_driver_buffer_length = static_cast<int32_t>(to_driver_buffer_length);
+    metadata->to_clients_buffer_length = static_cast<int32_t>(to_clients_buffer_length);
 
     EXPECT_EQ(-1, aeron_context_request_driver_termination(m_driver.directory(), (uint8_t *)TERMINATION_KEY, strlen(TERMINATION_KEY)));
     EXPECT_EQ(EINVAL, aeron_errcode());
@@ -200,12 +203,14 @@ TEST_F(TerminateTest, shouldFailIfTokenIsLargerThanRingBufferMaxMessageSize)
 
     aeron_mapped_file_t mapped_file = {};
     size_t to_driver_buffer_length = AERON_MPSC_RB_MIN_CAPACITY + AERON_RB_TRAILER_LENGTH;
-    mapped_file.length = AERON_CNC_VERSION_AND_META_DATA_LENGTH + to_driver_buffer_length;
+    size_t to_clients_buffer_length = 1024 + AERON_BROADCAST_BUFFER_TRAILER_LENGTH;
+    mapped_file.length = AERON_CNC_VERSION_AND_META_DATA_LENGTH + to_driver_buffer_length + to_clients_buffer_length;
     EXPECT_EQ(0, aeron_map_new_file(&mapped_file, filename, true, AERON_PAGE_MIN_SIZE)) << aeron_errmsg();
 
     auto *metadata = static_cast<aeron_cnc_metadata_t*>(mapped_file.addr);
     metadata->cnc_version = AERON_CNC_VERSION;
     metadata->to_driver_buffer_length = static_cast<int32_t>(to_driver_buffer_length);
+    metadata->to_clients_buffer_length = static_cast<int32_t>(to_clients_buffer_length);
 
     EXPECT_EQ(-1, aeron_context_request_driver_termination(m_driver.directory(), (uint8_t *)TERMINATION_KEY, 100));
     EXPECT_EQ(EINVAL, aeron_errcode());
@@ -225,12 +230,14 @@ TEST_F(TerminateTest, shouldFailIfDriverCommandRingBufferIsFull)
 
     aeron_mapped_file_t mapped_file = {};
     size_t to_driver_buffer_length = AERON_MPSC_RB_MIN_CAPACITY * 128 + AERON_RB_TRAILER_LENGTH;
-    mapped_file.length = AERON_CNC_VERSION_AND_META_DATA_LENGTH + to_driver_buffer_length;
+    size_t to_clients_buffer_length = 1024 + AERON_BROADCAST_BUFFER_TRAILER_LENGTH;
+    mapped_file.length = AERON_CNC_VERSION_AND_META_DATA_LENGTH + to_driver_buffer_length + to_clients_buffer_length;
     EXPECT_EQ(0, aeron_map_new_file(&mapped_file, filename, true, AERON_PAGE_MIN_SIZE)) << aeron_errmsg();
 
     auto *metadata = static_cast<aeron_cnc_metadata_t*>(mapped_file.addr);
     metadata->cnc_version = AERON_CNC_VERSION;
     metadata->to_driver_buffer_length = static_cast<int32_t>(to_driver_buffer_length);
+    metadata->to_clients_buffer_length = static_cast<int32_t>(to_clients_buffer_length);
 
     // pretend that command RB is full
     aeron_mpsc_rb_t rb;
@@ -239,6 +246,15 @@ TEST_F(TerminateTest, shouldFailIfDriverCommandRingBufferIsFull)
 
     EXPECT_EQ(-1, aeron_context_request_driver_termination(m_driver.directory(), (uint8_t *)TERMINATION_KEY, strlen(TERMINATION_KEY)));
     EXPECT_EQ(-AERON_CLIENT_ERROR_BUFFER_FULL, aeron_errcode());
+
+    rb.descriptor->tail_position = 0;
+    rb.descriptor->head_position = 0;
+    rb.descriptor->head_cache_position = 0;
+    aeron_err_clear();
+    EXPECT_EQ(1, aeron_context_request_driver_termination(
+        m_driver.directory(), (uint8_t *)TERMINATION_KEY, strlen(TERMINATION_KEY))) << aeron_errmsg();
+    EXPECT_EQ(0, aeron_errcode());
+    EXPECT_GT(rb.descriptor->tail_position, 0);
 
     aeron_unmap(&mapped_file);
 }

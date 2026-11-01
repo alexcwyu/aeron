@@ -15,6 +15,7 @@
  */
 
 #include <array>
+#include <cstring>
 #include <exception>
 #include <string>
 
@@ -101,7 +102,10 @@ public:
 
     static int64_t packTail(int32_t term_id, int32_t term_offset)
     {
-        return ((int64_t)term_id << 32) | term_offset;
+        const uint64_t raw_tail = (static_cast<uint64_t>(term_id) << 32) | static_cast<uint64_t>(term_offset);
+        int64_t packed_tail;
+        std::memcpy(&packed_tail, &raw_tail, sizeof(packed_tail));
+        return packed_tail;
     }
 
     static int64_t reserved_value_supplier(void *clientd, uint8_t *buffer, size_t frame_length)
@@ -599,6 +603,119 @@ TEST_F(ExclusivePublicationTest, offerMaxPositionExceededIfPublicationLimitReach
         nullptr);
 
     ASSERT_EQ(AERON_PUBLICATION_MAX_POSITION_EXCEEDED, position);
+}
+
+TEST_F(ExclusivePublicationTest, maxPositionSkipsIncompleteOrMisalignedPaddingAcrossAppendRoutes)
+{
+    const char *payload = "Aeron is awesome!";
+    const size_t length = strlen(payload);
+    const int32_t term_count = INT32_MAX;
+    const int32_t term_id = INT32_MIN + (INITIAL_TERM_ID - 1);
+    const size_t partition_index = aeron_logbuffer_index_by_term_count(term_count);
+    const size_t next_partition_index = (partition_index + 1) % AERON_LOGBUFFER_PARTITION_COUNT;
+    createPublication(term_count, TERM_LENGTH - 18, term_id);
+    aeron_mapped_buffer_t *term_buffer = &m_publication->log_buffer->mapped_raw_log.term_buffers[partition_index];
+    aeron_mapped_buffer_t *next_term_buffer =
+        &m_publication->log_buffer->mapped_raw_log.term_buffers[next_partition_index];
+    std::array<uint8_t, 64> expected_tail;
+    std::array<uint8_t, 32> expected_next;
+    expected_tail.fill(0xA5);
+    expected_next.fill(0x5A);
+    auto supplier = [](void *clientd, uint8_t *, size_t) -> int64_t
+    {
+        ++*static_cast<int *>(clientd);
+        return 0;
+    };
+
+    for (const int32_t remaining : {18, 28, 34})
+    {
+        const int32_t term_offset = TERM_LENGTH - remaining;
+        for (int route = 0; route < 4; ++route)
+        {
+            SCOPED_TRACE(remaining);
+            SCOPED_TRACE(route);
+            m_publication->term_offset = term_offset;
+            m_publication->log_meta_data->term_tail_counters[partition_index] = packTail(term_id, term_offset);
+            m_publication->log_meta_data->term_tail_counters[next_partition_index] = packTail(term_id + 1 - AERON_LOGBUFFER_PARTITION_COUNT, 1234);
+            std::memcpy(term_buffer->addr + TERM_LENGTH - expected_tail.size(), expected_tail.data(), expected_tail.size());
+            std::memcpy(next_term_buffer->addr, expected_next.data(), expected_next.size());
+            int supplier_calls = 0;
+            aeron_buffer_claim_t claim = {};
+            aeron_iovec_t iov = {const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(payload)), length};
+
+            for (int attempt = 0; attempt < 2; ++attempt)
+            {
+                int64_t result;
+                if (0 == route)
+                {
+                    result = aeron_exclusive_publication_offer(
+                        m_publication, reinterpret_cast<const uint8_t *>(payload), length, supplier, &supplier_calls);
+                }
+                else if (1 == route)
+                {
+                    result = aeron_exclusive_publication_offerv(m_publication, &iov, 1, supplier, &supplier_calls);
+                }
+                else if (2 == route)
+                {
+                    result = aeron_exclusive_publication_try_claim(m_publication, length, &claim);
+                }
+                else
+                {
+                    result = aeron_exclusive_publication_append_padding(m_publication, length);
+                }
+                EXPECT_EQ(AERON_PUBLICATION_MAX_POSITION_EXCEEDED, result);
+                EXPECT_EQ(packTail(term_id, term_offset + 64),
+                    m_publication->log_meta_data->term_tail_counters[partition_index]);
+                EXPECT_EQ(packTail(term_id + 1 - AERON_LOGBUFFER_PARTITION_COUNT, 1234),
+                    m_publication->log_meta_data->term_tail_counters[next_partition_index]);
+                EXPECT_EQ(term_count, m_publication->log_meta_data->active_term_count);
+                EXPECT_EQ(0, supplier_calls);
+                EXPECT_EQ(nullptr, claim.frame_header);
+                EXPECT_EQ(nullptr, claim.data);
+                EXPECT_EQ(0u, claim.length);
+                EXPECT_EQ(0, std::memcmp(
+                    expected_tail.data(), term_buffer->addr + TERM_LENGTH - expected_tail.size(), expected_tail.size()));
+                EXPECT_EQ(0, std::memcmp(expected_next.data(), next_term_buffer->addr, expected_next.size()));
+            }
+        }
+    }
+}
+
+TEST_F(ExclusivePublicationTest, offerPublishesComplete32BytePaddingAndRotatesTerm)
+{
+    const char *payload = "Aeron is awesome!";
+    const int32_t term_count = 51;
+    const int32_t term_offset = TERM_LENGTH - 32;
+    const int32_t term_id = INITIAL_TERM_ID + term_count;
+    const size_t partition_index = aeron_logbuffer_index_by_term_count(term_count);
+    const size_t next_partition_index = aeron_logbuffer_index_by_term_count(term_count + 1);
+    createPublication(term_count, term_offset, term_id);
+    m_publication->log_meta_data->term_tail_counters[next_partition_index] =
+        packTail(term_id + 1 - AERON_LOGBUFFER_PARTITION_COUNT, 1234);
+    int supplier_calls = 0;
+    auto supplier = [](void *clientd, uint8_t *, size_t) -> int64_t
+    {
+        ++*static_cast<int *>(clientd);
+        return 0;
+    };
+    const int64_t result = aeron_exclusive_publication_offer(
+        m_publication, reinterpret_cast<const uint8_t *>(payload), strlen(payload), supplier, &supplier_calls);
+
+    ASSERT_EQ(AERON_PUBLICATION_ADMIN_ACTION, result);
+    EXPECT_EQ(packTail(term_id, TERM_LENGTH + 32),
+        m_publication->log_meta_data->term_tail_counters[partition_index]);
+    EXPECT_EQ(packTail(term_id + 1, 0),
+        m_publication->log_meta_data->term_tail_counters[next_partition_index]);
+    EXPECT_EQ(term_count + 1, m_publication->log_meta_data->active_term_count);
+    EXPECT_EQ(0, supplier_calls);
+    const aeron_mapped_buffer_t *term_buffer = &m_publication->log_buffer->mapped_raw_log.term_buffers[partition_index];
+    auto *header = reinterpret_cast<aeron_data_header_t *>(term_buffer->addr + term_offset);
+    EXPECT_EQ(32, header->frame_header.frame_length);
+    EXPECT_EQ(AERON_HDR_TYPE_PAD, header->frame_header.type);
+    EXPECT_EQ(term_offset, header->term_offset);
+    EXPECT_EQ(term_id, header->term_id);
+    EXPECT_EQ(SESSION_ID, header->session_id);
+    EXPECT_EQ(STREAM_ID, header->stream_id);
 }
 
 TEST_F(ExclusivePublicationTest, offerPublicationErrorIfMessageIsLargerThanMaxMessageSize)

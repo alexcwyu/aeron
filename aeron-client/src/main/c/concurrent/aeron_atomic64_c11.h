@@ -26,14 +26,18 @@
 #pragma clang diagnostic ignored "-Wc11-extensions"
 #endif
 
+// DEV-699: native publication uses lock-free atomics on naturally aligned fields, retaining the wire layout.
+// Packed descriptors retain four-byte type alignment; their atomic field offsets and backing buffers are naturally aligned.
 #define AERON_GET_ACQUIRE(dst, src)                                           \
 do                                                                            \
 {                                                                             \
     AERON_ATOMIC_ASSERT_VOLATILE_LVALUE(                                      \
         src,                                                                  \
         "AERON_GET_ACQUIRE: src must be a volatile lvalue"); \
-    dst = (src);                                                              \
-    atomic_thread_fence(memory_order_acquire);                                \
+    _Static_assert(__atomic_always_lock_free(sizeof(src), 0), "Aeron atomic load must be lock-free"); \
+    dst = __atomic_load_n(                                                    \
+        (__typeof__(&(src)))__builtin_assume_aligned((const void *)&(src), __alignof__(__typeof__(src))), \
+        __ATOMIC_ACQUIRE);                                                    \
 }                                                                             \
 while (false)
 
@@ -43,8 +47,10 @@ do                                                                            \
     AERON_ATOMIC_ASSERT_VOLATILE_LVALUE(                                      \
         dst,                                                                  \
         "AERON_SET_RELEASE: dst must be a volatile lvalue"); \
-    atomic_thread_fence(memory_order_release);                                \
-    (dst) = (src);                                                            \
+    _Static_assert(__atomic_always_lock_free(sizeof(dst), 0), "Aeron atomic store must be lock-free"); \
+    __atomic_store_n(                                                         \
+        (__typeof__(&(dst)))__builtin_assume_aligned((const void *)&(dst), __alignof__(__typeof__(dst))), \
+        (src), __ATOMIC_RELEASE);                                             \
 }                                                                             \
 while (false)
 

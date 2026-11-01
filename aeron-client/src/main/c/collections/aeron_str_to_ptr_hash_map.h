@@ -86,6 +86,8 @@ inline int aeron_str_to_ptr_hash_map_init(aeron_str_to_ptr_hash_map_t *map, size
 
     if (aeron_alloc((void **)&map->values, (capacity * sizeof(void *))) < 0)
     {
+        aeron_free(map->keys);
+        map->keys = NULL;
         AERON_APPEND_ERR("%s", "Unable to allocate values");
         return -1;
     }
@@ -109,7 +111,6 @@ inline void aeron_str_to_ptr_hash_map_delete(aeron_str_to_ptr_hash_map_t *map)
 inline int aeron_str_to_ptr_hash_map_rehash(aeron_str_to_ptr_hash_map_t *map, size_t new_capacity)
 {
     size_t mask = new_capacity - 1;
-    map->resize_threshold = (size_t)((float)new_capacity * map->load_factor);
 
     aeron_str_to_ptr_hash_map_key_t *tmp_keys;
     void **tmp_values;
@@ -154,10 +155,12 @@ inline int aeron_str_to_ptr_hash_map_rehash(aeron_str_to_ptr_hash_map_t *map, si
     map->keys = tmp_keys;
     map->values = tmp_values;
     map->capacity = new_capacity;
+    map->resize_threshold = (size_t)((float)new_capacity * map->load_factor);
 
     return 0;
 }
 
+/* DEV-701: rehashes before inserting so a failed growth leaves the map unchanged */
 inline int aeron_str_to_ptr_hash_map_put(aeron_str_to_ptr_hash_map_t *map, const char *key, size_t key_len, void *value)
 {
     if (NULL == value)
@@ -184,23 +187,22 @@ inline int aeron_str_to_ptr_hash_map_put(aeron_str_to_ptr_hash_map_t *map, const
 
     if (NULL == old_value)
     {
+        if (map->size + 1 > map->resize_threshold)
+        {
+            if (map->capacity > SIZE_MAX / 2 || aeron_str_to_ptr_hash_map_rehash(map, map->capacity << 1) < 0)
+            {
+                return -1;
+            }
+            mask = map->capacity - 1;
+            index = aeron_str_to_ptr_hash_map_hash_key(hash_code, mask);
+            while (NULL != map->values[index]) { index = (index + 1) & mask; }
+        }
         ++map->size;
         map->keys[index].str = key;
         map->keys[index].hash_code = hash_code;
         map->keys[index].str_length = key_len;
     }
-
     map->values[index] = value;
-
-    if (map->size > map->resize_threshold)
-    {
-        size_t new_capacity = map->capacity << 1;
-
-        if (aeron_str_to_ptr_hash_map_rehash(map, new_capacity) < 0)
-        {
-            return -1;
-        }
-    }
 
     return 0;
 }

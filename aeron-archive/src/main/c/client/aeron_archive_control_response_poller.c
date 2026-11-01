@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include <errno.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "aeron_archive.h"
 #include "aeron_archive_control_response_poller.h"
@@ -41,6 +43,7 @@ int aeron_archive_control_response_poller_create(
     aeron_subscription_t *subscription,
     int fragment_limit)
 {
+    *poller = NULL;
     aeron_archive_control_response_poller_t *_poller = NULL;
 
     if (aeron_alloc((void **)&_poller, sizeof(aeron_archive_control_response_poller_t)) < 0)
@@ -58,6 +61,7 @@ int aeron_archive_control_response_poller_create(
         _poller) < 0)
     {
         AERON_APPEND_ERR("%s", "aeron_fragment_assembler_create\n");
+        aeron_archive_control_response_poller_close(_poller);
         return -1;
     }
 
@@ -65,6 +69,7 @@ int aeron_archive_control_response_poller_create(
     if (aeron_alloc((void **)&_poller->error_message, _poller->error_message_malloced_len) < 0)
     {
         AERON_APPEND_ERR("%s", "");
+        aeron_archive_control_response_poller_close(_poller);
         return -1;
     }
 
@@ -72,6 +77,7 @@ int aeron_archive_control_response_poller_create(
     if (aeron_alloc((void **)&_poller->encoded_challenge_buffer, _poller->encoded_challenge_buffer_malloced_len) < 0)
     {
         AERON_APPEND_ERR("%s", "");
+        aeron_archive_control_response_poller_close(_poller);
         return -1;
     }
 
@@ -223,24 +229,34 @@ aeron_controlled_fragment_handler_action_t aeron_archive_control_response_poller
             poller->is_code_error = poller->code_value == aeron_archive_client_controlResponseCode_ERROR;
             poller->is_code_ok = poller->code_value == aeron_archive_client_controlResponseCode_OK;
 
-            uint32_t error_message_len = aeron_archive_client_controlResponse_errorMessage_length(&control_response);
-            uint32_t len_with_terminator = error_message_len + 1;
+            /* DEV-702: the decoder bounds-checks the error message against its frame before the buffer grows */
+            struct aeron_archive_client_controlResponse_string_view error_view =
+                aeron_archive_client_controlResponse_get_errorMessage_as_string_view(&control_response);
+            if (NULL == error_view.data)
+            {
+                AERON_SET_ERR(EINVAL, "%s", "archive control response error message exceeds its frame");
+                poller->error_on_fragment = true;
+                poller->is_poll_complete = true;
+                return AERON_ACTION_BREAK;
+            }
+            size_t len_with_terminator = (size_t)error_view.length + 1;
             if (len_with_terminator > poller->error_message_malloced_len)
             {
-                if (aeron_reallocf((void **)&poller->error_message, len_with_terminator) < 0)
+                char *replacement = NULL;
+                if (aeron_alloc((void **)&replacement, len_with_terminator) < 0)
                 {
                     AERON_APPEND_ERR("%s", "unable to reallocate error_message");
                     poller->error_on_fragment = true;
+                    poller->is_poll_complete = true;
                     return AERON_ACTION_BREAK;
                 }
+                aeron_free(poller->error_message);
+                poller->error_message = replacement;
                 poller->error_message_malloced_len = len_with_terminator;
             }
 
-            aeron_archive_client_controlResponse_get_errorMessage(
-                &control_response,
-                poller->error_message,
-                error_message_len);
-            poller->error_message[error_message_len] = '\0';
+            memcpy(poller->error_message, error_view.data, error_view.length);
+            poller->error_message[error_view.length] = '\0';
 
             poller->is_control_response = true;
             poller->is_poll_complete = true;
@@ -270,15 +286,26 @@ aeron_controlled_fragment_handler_action_t aeron_archive_control_response_poller
             poller->is_code_ok = false;
 
             uint32_t encoded_challenge_length = aeron_archive_client_challenge_encodedChallenge_length(&challenge);
-            uint32_t len_with_terminator = encoded_challenge_length + 1;
+            if (UINT32_MAX == encoded_challenge_length)
+            {
+                AERON_SET_ERR(EINVAL, "%s", "archive variable data length cannot include a terminator");
+                poller->error_on_fragment = true;
+                poller->is_poll_complete = true;
+                return AERON_ACTION_BREAK;
+            }
+            size_t len_with_terminator = (size_t)encoded_challenge_length + 1;
             if (len_with_terminator > poller->encoded_challenge_buffer_malloced_len)
             {
-                if (aeron_reallocf((void **)&poller->encoded_challenge_buffer, len_with_terminator) < 0)
+                char *replacement = NULL;
+                if (aeron_alloc((void **)&replacement, len_with_terminator) < 0)
                 {
                     AERON_SET_ERR(ENOMEM, "%s", "unable to reallocate encoded_challenge_buffer");
                     poller->error_on_fragment = true;
+                    poller->is_poll_complete = true;
                     return AERON_ACTION_BREAK;
                 }
+                aeron_free(poller->encoded_challenge_buffer);
+                poller->encoded_challenge_buffer = replacement;
                 poller->encoded_challenge_buffer_malloced_len = len_with_terminator;
             }
 

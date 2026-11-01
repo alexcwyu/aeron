@@ -19,6 +19,7 @@
 #include <c/aeron_archive_client/recordingDescriptor.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <string.h>
 
 #include "aeron_alloc.h"
 #include "aeron_archive_async_client.h"
@@ -435,21 +436,25 @@ static aeron_controlled_fragment_handler_action_t poll_handler(
                 }
 
                 char *error_message = NULL;
-                uint32_t error_message_len = aeron_archive_client_controlResponse_errorMessage_length(&control_response);
-                if (0 < error_message_len)
+                /* DEV-702: the decoder bounds-checks the error message against its frame before anything is allocated */
+                struct aeron_archive_client_controlResponse_string_view error_view =
+                    aeron_archive_client_controlResponse_get_errorMessage_as_string_view(&control_response);
+                if (NULL == error_view.data)
                 {
-                    error_message = malloc(error_message_len + 1);
-                    if (NULL == error_message)
+                    AERON_SET_ERR(EINVAL, "%s", "archive control response error message exceeds its frame");
+                    client->error_on_fragment = true;
+                    return AERON_ACTION_BREAK;
+                }
+                if (0 < error_view.length)
+                {
+                    if (aeron_alloc((void **)&error_message, (size_t)error_view.length + 1) < 0)
                     {
-                        AERON_SET_ERR(ENOMEM, "failed to malloc error_message of length %" PRIu32, error_message_len);
+                        AERON_APPEND_ERR("failed to allocate error_message of length %" PRIu32, (uint32_t)error_view.length);
                         client->error_on_fragment = true;
                         return AERON_ACTION_BREAK;
                     }
-                    aeron_archive_client_controlResponse_get_errorMessage(
-                        &control_response,
-                        error_message,
-                        error_message_len);
-                    error_message[error_message_len] = '\0';
+                    memcpy(error_message, error_view.data, error_view.length);
+                    error_message[error_view.length] = '\0';
                 }
 
                 const int64_t _relevant_id = aeron_archive_client_controlResponseCode_ERROR == code
@@ -463,7 +468,7 @@ static aeron_controlled_fragment_handler_action_t poll_handler(
                     code,
                     error_message != NULL ? error_message : "");
 
-                free(error_message);
+                aeron_free(error_message);
             }
             break;
         }

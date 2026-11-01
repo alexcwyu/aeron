@@ -15,6 +15,13 @@
  */
 
 #include <thread>
+#include <array>
+#include <utility>
+#include <algorithm>
+#include <chrono>
+#include <vector>
+#include <memory>
+#include <cstring>
 
 #include "gtest/gtest.h"
 #include <gmock/gmock-matchers.h>
@@ -27,11 +34,17 @@ extern "C"
 #include "aeronc.h"
 #include "aeron_agent.h"
 #include "aeron_client.h"
+#include "aeron_image.h"
+#include "aeron_publication.h"
+#include "concurrent/aeron_counters_manager.h"
+#include <errno.h>
+#include "aeron_alloc.h"
 #include "aeron_counter.h"
 #include "aeron_counters.h"
 #include "client/aeron_archive.h"
 #include "client/aeron_archive_client.h"
 #include "client/aeron_archive_client_version.h"
+#include "client/aeron_archive_async_connect.h"
 #include "client/aeron_archive_context.h"
 #include "uri/aeron_uri_string_builder.h"
 #include "util/aeron_env.h"
@@ -116,12 +129,22 @@ public:
         }
     }
 
-    void DoSetUp(std::int64_t archiveId = 42, std::int32_t maxConcurrentReplays = 100)
+    void DoSetUp(std::int64_t archiveId = 42, std::int32_t maxConcurrentReplays = 100, int maxRecordings = -1, const std::string& clientTimeout = "")
     {
         char aeron_dir[AERON_MAX_PATH];
         aeron_default_path(aeron_dir, sizeof(aeron_dir));
 
         std::string sourceArchiveDir = m_archiveDir + AERON_FILE_SEP + "source";
+        auto properties = TestArchive::defaultProperties();
+        if (!clientTimeout.empty())
+        {
+            properties["aeron.client.liveness.timeout"] = clientTimeout;
+            properties["aeron.timer.interval"] = "100ms";
+        }
+        if (maxRecordings >= 0)
+        {
+            properties["aeron.archive.max.concurrent.recordings"] = std::to_string(maxRecordings);
+        }
         m_testArchive = std::make_shared<TestArchive>(
             aeron_dir,
             sourceArchiveDir,
@@ -129,7 +152,7 @@ public:
             "aeron:udp?endpoint=localhost:8010",
             "aeron:udp?endpoint=localhost:0",
             archiveId,
-            maxConcurrentReplays);
+            maxConcurrentReplays, properties);
     }
 
     void DoTearDown()
@@ -2190,11 +2213,19 @@ TEST_F(AeronCArchiveTest, shouldMergeFromReplayToLive)
             &messages_published,
             &clientd.received))
         {
+            aeron_image_t *image = aeron_archive_replay_merge_image(replay_merge);
+            ASSERT_NE(nullptr, image);
+            aeron_image_incr_refcnt(image);
+            const int64_t retained = aeron_image_refcnt_acquire(image);
             ASSERT_EQ_ERR(0, aeron_archive_replay_merge_close(replay_merge));
+            EXPECT_EQ(retained - 1, aeron_image_refcnt_acquire(image));
+            ASSERT_EQ_ERR(0, aeron_image_release(image));
+            ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
             break;
         }
 
         ASSERT_EQ_ERR(0, aeron_archive_replay_merge_close(replay_merge));
+        ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
         idle();
     }
 
@@ -3168,6 +3199,32 @@ TEST_F(AeronCArchiveIdTest, shouldFailWithErrorIfAeronClientFailsToConnect)
     EXPECT_EQ(0, aeron_archive_context_close(m_ctx));
 }
 
+struct QueuedSessionIdInvoker
+{
+    aeron_client_conductor_t *conductor;
+    size_t executed;
+
+    static void invoke(void *clientd)
+    {
+        auto *invoker = static_cast<QueuedSessionIdInvoker *>(clientd);
+        aeron_mpsc_rb_read(invoker->conductor->command_rb,
+            [](int32_t type, const void *payload, size_t length, void *state)
+            {
+                auto *executor = static_cast<QueuedSessionIdInvoker *>(state);
+                ASSERT_EQ(1, type);
+                ASSERT_EQ(sizeof(uintptr_t), length);
+                uintptr_t address = 0;
+                memcpy(&address, payload, sizeof(address));
+                auto *command = reinterpret_cast<aeron_async_get_next_available_session_id_t *>(address);
+                ASSERT_NE(nullptr, command);
+                ASSERT_EQ(AERON_CLIENT_MANAGED_RESOURCE_TYPE_NEXT_AVAILABLE_SESSION_ID, command->type);
+                ASSERT_NE(nullptr, command->command_base.func);
+                EXPECT_EQ(0, command->command_base.func(executor->conductor, command)) << aeron_errmsg();
+                ++executor->executed;
+            }, invoker, 1);
+    }
+};
+
 TEST_F(AeronCArchiveIdTest, shouldApplyDefaultParametersToRequestAndResponseChannels)
 {
     ASSERT_EQ_ERR(0, aeron_archive_context_init(&m_ctx));
@@ -3191,6 +3248,8 @@ TEST_F(AeronCArchiveIdTest, shouldApplyDefaultParametersToRequestAndResponseChan
     ASSERT_EQ_ERR(0, aeron_alloc_aligned((void**)&command_buffer, &command_offset, buffer_capacity, AERON_CACHE_LINE_LENGTH));
     ASSERT_EQ_ERR(0, aeron_mpsc_rb_init(&command_rb, command_buffer + command_offset, buffer_capacity));
     aeron.conductor.command_rb = &command_rb;
+    QueuedSessionIdInvoker invoker{&aeron.conductor, 0};
+    ASSERT_EQ_ERR(0, aeron_archive_context_set_delegating_invoker(m_ctx, QueuedSessionIdInvoker::invoke, &invoker));
 
     aeron_archive_context_set_aeron(m_ctx, &aeron);
     aeron_archive_context_set_error_handler(m_ctx, error_handler, nullptr);
@@ -3198,6 +3257,8 @@ TEST_F(AeronCArchiveIdTest, shouldApplyDefaultParametersToRequestAndResponseChan
     aeron_archive_context_set_control_mtu_length(m_ctx, 2048);
     aeron_archive_context_set_control_term_buffer_sparse(m_ctx, false);
     ASSERT_EQ_ERR(0, aeron_archive_context_conclude(m_ctx));
+    EXPECT_EQ(1u, invoker.executed);
+    EXPECT_EQ(0, aeron_mpsc_rb_size(&command_rb));
 
     aeron_uri_string_builder_t request_channel;
     EXPECT_EQ(0, aeron_uri_string_builder_init_on_string(
@@ -3251,6 +3312,8 @@ TEST_F(AeronCArchiveIdTest, shouldNotApplyDefaultParametersToRequestAndResponseC
     ASSERT_EQ_ERR(0, aeron_alloc_aligned((void**)&command_buffer, &command_offset, buffer_capacity, AERON_CACHE_LINE_LENGTH));
     ASSERT_EQ_ERR(0, aeron_mpsc_rb_init(&command_rb, command_buffer + command_offset, buffer_capacity));
     aeron.conductor.command_rb = &command_rb;
+    QueuedSessionIdInvoker invoker{&aeron.conductor, 0};
+    ASSERT_EQ_ERR(0, aeron_archive_context_set_delegating_invoker(m_ctx, QueuedSessionIdInvoker::invoke, &invoker));
 
     aeron_archive_context_set_aeron(m_ctx, &aeron);
     aeron_archive_context_set_error_handler(m_ctx, error_handler, nullptr);
@@ -3258,6 +3321,8 @@ TEST_F(AeronCArchiveIdTest, shouldNotApplyDefaultParametersToRequestAndResponseC
     aeron_archive_context_set_control_mtu_length(m_ctx, 2048);
     aeron_archive_context_set_control_term_buffer_sparse(m_ctx, false);
     ASSERT_EQ_ERR(0, aeron_archive_context_conclude(m_ctx));
+    EXPECT_EQ(1u, invoker.executed);
+    EXPECT_EQ(0, aeron_mpsc_rb_size(&command_rb));
 
     aeron_uri_string_builder_t request_channel;
     EXPECT_EQ(0, aeron_uri_string_builder_init_on_string(
@@ -4908,3 +4973,575 @@ TEST_F(AeronArchiveClientNameTest, shouldHaveErrorMessagesForArchiveErrorCodes)
     EXPECT_STREQ("recording is empty", aeron_error_code_str(AERON_ARCHIVE_ERROR_CODE_EMPTY_RECORDING));
     EXPECT_STREQ("invalid position", aeron_error_code_str(AERON_ARCHIVE_ERROR_CODE_INVALID_POSITION));
 }
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+TEST_F(AeronCArchiveTest, replayMergeRejectsEachAllocationFailureAndCanRetry)
+{
+    connect();
+    aeron_subscription_t *subscription = addSubscription("aeron:udp?control-mode=manual", 19301);
+    for (const char *destination : {"aeron:udp?endpoint=localhost:0", "aeron:udp?endpoint=localhost:29301"})
+    {
+        bool succeeded = false;
+        int failures = 0;
+        for (int stage = 0; stage < 64; ++stage)
+        {
+            aeron_archive_replay_merge_t *merge = nullptr;
+            aeron_alloc_fail_after(stage);
+            const int result = aeron_archive_replay_merge_init(
+                &merge, subscription, m_archive, "aeron:udp", destination,
+                "aeron:udp?endpoint=localhost:29302", 0, 0, aeron_epoch_clock(), 5000);
+            aeron_alloc_fail_after(-1);
+            if (0 == result)
+            {
+                ASSERT_NE(nullptr, merge);
+                EXPECT_TRUE(EqualOrErrmsg(0, aeron_archive_replay_merge_close(merge)));
+                succeeded = true;
+                break;
+            }
+            EXPECT_EQ(ENOMEM, aeron_errcode()) << "allocation stage " << stage << " " << destination;
+            EXPECT_EQ(nullptr, merge) << "allocation stage " << stage;
+            ++failures;
+        }
+        EXPECT_TRUE(succeeded) << destination;
+        EXPECT_GE(failures, 6);
+    }
+    for (const char *destination : {"aeron:udp", "aeron:udp?endpoint=x"})
+    {
+        aeron_archive_replay_merge_t *merge = nullptr;
+        EXPECT_EQ(-1, aeron_archive_replay_merge_init(
+            &merge, subscription, m_archive, "aeron:udp", destination,
+            "aeron:udp?endpoint=localhost:29302", 0, 0, aeron_epoch_clock(), 5000));
+        EXPECT_EQ(EINVAL, aeron_errcode());
+        EXPECT_EQ(nullptr, merge);
+    }
+    ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
+}
+#endif
+
+TEST_F(AeronCArchiveTest, replayMergeCloseReportsDestinationFailureAndCanRetry)
+{
+    connect();
+    aeron_subscription_t *subscription = addSubscription("aeron:udp?control-mode=manual", 19302);
+    aeron_archive_replay_merge_t *merge = nullptr;
+    ASSERT_EQ_ERR(0, aeron_archive_replay_merge_init(
+        &merge, subscription, m_archive, "aeron:udp", "aeron:udp?endpoint=localhost:999999",
+        "aeron:udp?endpoint=localhost:29302", 0, 0, aeron_epoch_clock(), 5000));
+    EXPECT_EQ(-1, aeron_archive_replay_merge_close(merge));
+    EXPECT_NE(0, aeron_errcode());
+    EXPECT_THAT(std::string(aeron_errmsg()), testing::HasSubstr("port"));
+    merge = nullptr;
+    ASSERT_EQ_ERR(0, aeron_archive_replay_merge_init(
+        &merge, subscription, m_archive, "aeron:udp", "aeron:udp?endpoint=localhost:0",
+        "aeron:udp?endpoint=localhost:29302", 0, 0, aeron_epoch_clock(), 5000));
+    ASSERT_EQ_ERR(0, aeron_archive_replay_merge_close(merge));
+    ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
+}
+
+TEST_F(AeronCArchiveTest, replayMergeCloseReleasesLocalOwnershipWhenClientIsTerminal)
+{
+    connect();
+    aeron_subscription_t *subscription = addSubscription("aeron:udp?control-mode=manual", 19303);
+    aeron_archive_replay_merge_t *merge = nullptr;
+    ASSERT_EQ_ERR(0, aeron_archive_replay_merge_init(
+        &merge, subscription, m_archive, "aeron:udp", "aeron:udp?endpoint=localhost:0",
+        "aeron:udp?endpoint=localhost:29303", 0, 0, aeron_epoch_clock(), 5000));
+    ASSERT_EQ_ERR(0, aeron_agent_stop(&m_aeron->runner));
+    AERON_SET_RELEASE(m_aeron->conductor.is_closed, true);
+    const int close_result = aeron_archive_replay_merge_close(merge);
+    AERON_SET_RELEASE(m_aeron->conductor.is_closed, false);
+    AERON_SET_RELEASE(m_aeron->runner.running, true);
+    ASSERT_EQ_ERR(0, aeron_agent_start(&m_aeron->runner));
+    EXPECT_TRUE(EqualOrErrmsg(0, close_result));
+    ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
+}
+
+TEST_F(AeronCArchiveTest, rejectedDuplicateRecordedPublicationPreservesOriginalReference)
+{
+    connect();
+    const char *channel = "aeron:ipc";
+    const int32_t stream_id = 19304;
+    aeron_subscription_t *subscription = addSubscription(channel, stream_id);
+    aeron_publication_t *original = addPublication(channel, stream_id);
+    aeron_publication_constants_t before;
+    ASSERT_EQ_ERR(0, aeron_publication_constants(original, &before));
+    for (int i = 0; i < 3; ++i)
+    {
+        aeron_publication_t *duplicate = nullptr;
+        EXPECT_EQ(-1, aeron_archive_add_recorded_publication(&duplicate, m_archive, channel, stream_id));
+        EXPECT_EQ(nullptr, duplicate);
+        EXPECT_THAT(std::string(aeron_errmsg()), testing::HasSubstr("publication already added"));
+    }
+    EXPECT_FALSE(aeron_publication_is_closed(original));
+    aeron_publication_constants_t after;
+    ASSERT_EQ_ERR(0, aeron_publication_constants(original, &after));
+    EXPECT_EQ(before.registration_id, after.registration_id);
+    const uint8_t payload = 42;
+    const int64_t deadline = aeron_epoch_clock() + 5000;
+    int64_t position;
+    do
+    {
+        position = aeron_publication_offer(original, &payload, 1, nullptr, nullptr);
+        idle();
+    }
+    while (position < 0 && aeron_epoch_clock() < deadline);
+    EXPECT_GT(position, 0);
+    const int32_t limit_counter_id = original->position_limit_counter_id;
+    ASSERT_EQ_ERR(0, aeron_publication_close(original, nullptr, nullptr));
+    ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
+    const int64_t cleanup_deadline = aeron_epoch_clock() + 15000;
+    int32_t counter_state = AERON_COUNTER_RECORD_ALLOCATED;
+    while (AERON_COUNTER_RECORD_ALLOCATED == counter_state && aeron_epoch_clock() < cleanup_deadline)
+    {
+        ASSERT_EQ_ERR(0, aeron_counters_reader_counter_state(
+            aeron_counters_reader(m_aeron), limit_counter_id, &counter_state));
+        idle();
+    }
+    EXPECT_NE(AERON_COUNTER_RECORD_ALLOCATED, counter_state);
+}
+
+class AeronCArchiveNoRecordingCapacityTest : public AeronCArchiveTestBase, public testing::Test
+{
+public:
+    void SetUp() override { DoSetUp(42, 100, 0); }
+    void TearDown() override { DoTearDown(); }
+};
+
+TEST_F(AeronCArchiveNoRecordingCapacityTest, rejectedNormalAndExclusiveRecordingReleasePublications)
+{
+    connect();
+    aeron_counters_reader_t *reader = aeron_counters_reader(m_aeron);
+    const auto publication_count = [reader]()
+    {
+        int count = 0;
+        for (int32_t id = 0; id <= aeron_counters_reader_max_counter_id(reader); ++id)
+        {
+            int32_t state = 0;
+            int32_t type = 0;
+            if (0 == aeron_counters_reader_counter_state(reader, id, &state) &&
+                AERON_COUNTER_RECORD_ALLOCATED == state &&
+                0 == aeron_counters_reader_counter_type_id(reader, id, &type) &&
+                AERON_COUNTER_PUBLISHER_LIMIT_TYPE_ID == type)
+            {
+                ++count;
+            }
+        }
+        return count;
+    };
+    const int baseline = publication_count();
+    for (int i = 0; i < 3; ++i)
+    {
+        aeron_publication_t *normal = nullptr;
+        EXPECT_EQ(-1, aeron_archive_add_recorded_publication(&normal, m_archive, "aeron:ipc", 19400 + i));
+        EXPECT_EQ(nullptr, normal);
+        EXPECT_THAT(std::string(aeron_errmsg()), testing::HasSubstr("max concurrent recordings"));
+        aeron_exclusive_publication_t *exclusive = nullptr;
+        EXPECT_EQ(-1, aeron_archive_add_recorded_exclusive_publication(
+            &exclusive, m_archive, "aeron:ipc", 19500 + i));
+        EXPECT_EQ(nullptr, exclusive);
+        EXPECT_THAT(std::string(aeron_errmsg()), testing::HasSubstr("max concurrent recordings"));
+    }
+    const int64_t deadline = aeron_epoch_clock() + 15000;
+    while (publication_count() != baseline && aeron_epoch_clock() < deadline)
+    {
+        idle();
+    }
+    EXPECT_EQ(baseline, publication_count());
+}
+
+static int64_t archiveTestCounterValue(aeron_counters_reader_t *reader, int32_t type_id, bool count)
+{
+    int64_t result = 0;
+    for (int32_t id = 0; id <= aeron_counters_reader_max_counter_id(reader); ++id)
+    {
+        int32_t state = 0;
+        int32_t type = 0;
+        if (0 == aeron_counters_reader_counter_state(reader, id, &state) &&
+            AERON_COUNTER_RECORD_ALLOCATED == state &&
+            0 == aeron_counters_reader_counter_type_id(reader, id, &type) && type_id == type)
+        {
+            result += count ? 1 : aeron_counter_get_acquire(aeron_counters_reader_addr(reader, id));
+        }
+    }
+    return result;
+}
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+TEST_F(AeronCArchiveTest, recordingChannelAllocationFailureReclaimsBothPublicationKindsAndAllowsRetry)
+{
+    connect();
+    aeron_counters_reader_t *reader = aeron_counters_reader(m_aeron);
+    const auto count = [reader]()
+    {
+        return archiveTestCounterValue(reader, AERON_COUNTER_PUBLISHER_LIMIT_TYPE_ID, true);
+    };
+    const int64_t baseline = count();
+    for (bool exclusive : {false, true})
+    {
+        aeron_publication_t *publication = nullptr;
+        aeron_exclusive_publication_t *exclusive_publication = nullptr;
+        aeron_alloc_fail_after(2);
+        const int result = exclusive ? aeron_archive_add_recorded_exclusive_publication(
+            &exclusive_publication, m_archive, "aeron:ipc", 19600) :
+            aeron_archive_add_recorded_publication(&publication, m_archive, "aeron:ipc", 19600);
+        aeron_alloc_fail_after(-1);
+        EXPECT_EQ(-1, result);
+        EXPECT_EQ(ENOMEM, aeron_errcode());
+        EXPECT_EQ(nullptr, publication);
+        EXPECT_EQ(nullptr, exclusive_publication);
+        const int64_t deadline = aeron_epoch_clock() + 15000;
+        while (count() != baseline && aeron_epoch_clock() < deadline) { idle(); }
+        ASSERT_EQ(baseline, count());
+        if (exclusive)
+        {
+            ASSERT_EQ_ERR(0, aeron_archive_add_recorded_exclusive_publication(
+                &exclusive_publication, m_archive, "aeron:ipc", 19600));
+            ASSERT_EQ_ERR(0, aeron_archive_stop_recording_exclusive_publication(m_archive, exclusive_publication));
+            ASSERT_EQ_ERR(0, aeron_exclusive_publication_close(exclusive_publication, nullptr, nullptr));
+        }
+        else
+        {
+            ASSERT_EQ_ERR(0, aeron_archive_add_recorded_publication(&publication, m_archive, "aeron:ipc", 19600));
+            ASSERT_EQ_ERR(0, aeron_archive_stop_recording_publication(m_archive, publication));
+            ASSERT_EQ_ERR(0, aeron_publication_close(publication, nullptr, nullptr));
+        }
+        const int64_t retry_deadline = aeron_epoch_clock() + 15000;
+        while (count() != baseline && aeron_epoch_clock() < retry_deadline) { idle(); }
+        ASSERT_EQ(baseline, count());
+    }
+}
+
+TEST_F(AeronCArchiveTest, activeReplayIsStoppedWhenDestinationCloseAllocationFails)
+{
+    connect();
+    aeron_counters_reader_t *reader = aeron_counters_reader(m_aeron);
+    const int64_t baseline = archiveTestCounterValue(reader, AERON_COUNTER_ARCHIVE_REPLAY_SESSION_COUNT_TYPE_ID, false);
+    aeron_publication_t *publication = nullptr;
+    ASSERT_EQ_ERR(0, aeron_archive_add_recorded_publication(&publication, m_archive, "aeron:ipc", 19601));
+    setupCounters(aeron_publication_session_id(publication));
+    offerMessages(publication, 20000);
+    waitUntilCaughtUp(aeron_publication_position(publication));
+    aeron_subscription_t *subscription = addSubscription("aeron:udp?control-mode=manual", 19602);
+    aeron_archive_replay_merge_t *merge = nullptr;
+    ASSERT_EQ_ERR(0, aeron_archive_replay_merge_init(
+        &merge, subscription, m_archive, "aeron:udp", "aeron:udp?endpoint=localhost:0",
+        "aeron:udp?endpoint=localhost:29602", m_recording_id_from_counter, 0, aeron_epoch_clock(), 10000));
+    const int64_t deadline = aeron_epoch_clock() + 10000;
+    while (nullptr == aeron_archive_replay_merge_image(merge) && aeron_epoch_clock() < deadline)
+    {
+        int work = 0;
+        ASSERT_EQ_ERR(0, aeron_archive_replay_merge_do_work(&work, merge));
+        idle();
+    }
+    aeron_image_t *image = aeron_archive_replay_merge_image(merge);
+    ASSERT_NE(nullptr, image);
+    ASSERT_FALSE(aeron_archive_replay_merge_is_merged(merge));
+    ASSERT_EQ(baseline + 1, archiveTestCounterValue(reader, AERON_COUNTER_ARCHIVE_REPLAY_SESSION_COUNT_TYPE_ID, false));
+    aeron_image_incr_refcnt(image);
+    const int64_t retained = aeron_image_refcnt_acquire(image);
+    aeron_alloc_fail_after(0);
+    const int close_result = aeron_archive_replay_merge_close(merge);
+    aeron_alloc_fail_after(-1);
+    EXPECT_EQ(-1, close_result);
+    EXPECT_EQ(ENOMEM, aeron_errcode());
+    EXPECT_EQ(retained - 1, aeron_image_refcnt_acquire(image));
+    ASSERT_EQ_ERR(0, aeron_image_release(image));
+    const int64_t stop_deadline = aeron_epoch_clock() + 10000;
+    while (baseline != archiveTestCounterValue(reader, AERON_COUNTER_ARCHIVE_REPLAY_SESSION_COUNT_TYPE_ID, false) &&
+        aeron_epoch_clock() < stop_deadline) { idle(); }
+    EXPECT_EQ(baseline, archiveTestCounterValue(reader, AERON_COUNTER_ARCHIVE_REPLAY_SESSION_COUNT_TYPE_ID, false));
+    ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
+    ASSERT_EQ_ERR(0, aeron_archive_stop_recording_publication(m_archive, publication));
+    ASSERT_EQ_ERR(0, aeron_publication_close(publication, nullptr, nullptr));
+}
+#endif
+
+class AeronCArchiveClientTimeoutTest : public AeronCArchiveTestBase, public testing::Test
+{
+public:
+    void SetUp() override { DoSetUp(42, 100, -1, "1s"); }
+    void TearDown() override { DoTearDown(); }
+};
+
+TEST_F(AeronCArchiveClientTimeoutTest, replayMergeClosesAfterActualClientTimeout)
+{
+    connect();
+    aeron_subscription_t *subscription = addSubscription("aeron:udp?control-mode=manual", 19603);
+    aeron_archive_replay_merge_t *merge = nullptr;
+    ASSERT_EQ_ERR(0, aeron_archive_replay_merge_init(
+        &merge, subscription, m_archive, "aeron:udp", "aeron:udp?endpoint=localhost:0",
+        "aeron:udp?endpoint=localhost:29603", 0, 0, aeron_epoch_clock(), 5000));
+    ASSERT_EQ_ERR(0, aeron_agent_stop(&m_aeron->runner));
+    std::vector<int> errors;
+    m_aeron->conductor.error_handler_clientd = &errors;
+    m_aeron->conductor.error_handler = [](void *clientd, int code, const char *)
+    {
+        static_cast<std::vector<int> *>(clientd)->push_back(code);
+    };
+    std::this_thread::sleep_for(std::chrono::nanoseconds(m_aeron->conductor.inter_service_timeout_ns) +
+        std::chrono::milliseconds(100));
+    aeron_client_conductor_do_work(&m_aeron->conductor);
+    EXPECT_TRUE(aeron_is_closed(m_aeron));
+    EXPECT_TRUE(std::any_of(errors.begin(), errors.end(), [](int code)
+    {
+        return AERON_CLIENT_ERROR_CLIENT_TIMEOUT == code || AERON_CLIENT_ERROR_CONDUCTOR_SERVICE_TIMEOUT == code;
+    }));
+    EXPECT_TRUE(EqualOrErrmsg(0, aeron_archive_replay_merge_close(merge)));
+    m_aeron->conductor.error_handler = [](void *, int, const char *) {};
+    m_aeron->conductor.error_handler_clientd = nullptr;
+}
+
+TEST_F(AeronCArchiveTest, replayRegistersWithInvokerAndDefaultIdleAcrossOrdinaryAndResponseChannels)
+{
+    connect();
+    int64_t recording_id, stop_position, halfway_position;
+    recordData(false, &recording_id, &stop_position, &halfway_position, 20);
+
+    aeron_context_t *client_context = nullptr;
+    ASSERT_EQ_ERR(0, aeron_context_init(&client_context));
+    const auto close_client_context = [](aeron_context_t *p) { aeron_context_close(p); };
+    std::unique_ptr<aeron_context_t, decltype(close_client_context)> client_context_guard(client_context, close_client_context);
+    ASSERT_EQ_ERR(0, aeron_context_set_dir(client_context, aeron_archive_context_get_aeron_directory_name(m_ctx)));
+    ASSERT_EQ_ERR(0, aeron_context_set_use_conductor_agent_invoker(client_context, true));
+    aeron_t *client = nullptr;
+    ASSERT_EQ_ERR(0, aeron_init(&client, client_context));
+    const auto close_client = [](aeron_t *p) { aeron_close(p); };
+    std::unique_ptr<aeron_t, decltype(close_client)> client_guard(client, close_client);
+    ASSERT_EQ_ERR(0, aeron_start(client));
+    aeron_archive_context_t *context = nullptr;
+    ASSERT_EQ_ERR(0, aeron_archive_context_init(&context));
+    const auto close_context = [](aeron_archive_context_t *p) { aeron_archive_context_close(p); };
+    std::unique_ptr<aeron_archive_context_t, decltype(close_context)> context_guard(context, close_context);
+    ASSERT_EQ_ERR(0, aeron_archive_context_set_aeron(context, client));
+    ASSERT_EQ_ERR(0, aeron_archive_context_set_control_request_channel(context, "aeron:udp?endpoint=localhost:8010"));
+    ASSERT_EQ_ERR(0, aeron_archive_context_set_control_response_channel(context, "aeron:udp?endpoint=localhost:0"));
+    ASSERT_EQ_ERR(0, aeron_archive_context_set_credentials_supplier(
+        context, encoded_credentials_supplier, nullptr, nullptr, &default_creds_clientd));
+    aeron_archive_t *archive = nullptr;
+    ASSERT_EQ_ERR(0, aeron_archive_connect(&archive, context));
+    const auto close_archive = [](aeron_archive_t *p) { aeron_archive_close(p); };
+    std::unique_ptr<aeron_archive_t, decltype(close_archive)> archive_guard(archive, close_archive);
+    EXPECT_TRUE(aeron_context_get_use_conductor_agent_invoker(aeron_context(client)));
+    for (const char *channel : {"aeron:ipc", "aeron:udp?endpoint=localhost:6666",
+        "aeron:udp?control-mode=response|control=localhost:10002"})
+    {
+        aeron_archive_replay_params_t params;
+        aeron_archive_replay_params_init(&params);
+        params.position = 0;
+        params.length = stop_position;
+        aeron_subscription_t *subscription = nullptr;
+        ASSERT_EQ_ERR(0, aeron_archive_replay(&subscription, archive, recording_id, channel, 19620, &params));
+        ASSERT_NE(nullptr, subscription);
+        fragment_handler_clientd_t consumed{};
+        const int64_t deadline = aeron_epoch_clock() + 15000;
+        while (consumed.received < 20 && aeron_epoch_clock() < deadline)
+        {
+            aeron_archive_context_invoke_aeron_client(aeron_archive_get_archive_context(archive));
+            ASSERT_GE(aeron_subscription_poll(subscription, fragment_handler, &consumed, 10), 0);
+        }
+        EXPECT_EQ(20u, consumed.received) << channel;
+        EXPECT_EQ(stop_position, consumed.position) << channel;
+        ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
+        aeron_archive_context_invoke_aeron_client(aeron_archive_get_archive_context(archive));
+    }
+}
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+TEST_F(AeronCArchiveTest, replayCleansEveryIpcSetupAllocationFailureAndAllowsRetry)
+{
+    struct ResetFailure { ~ResetFailure() { aeron_alloc_fail_after(-1); } } reset;
+    connect();
+    int64_t recording_id, stop_position, halfway_position;
+    recordData(false, &recording_id, &stop_position, &halfway_position, 20);
+    aeron_archive_replay_params_t params;
+    aeron_archive_replay_params_init(&params);
+    params.position = 0;
+    params.length = stop_position;
+    for (int stage = 0; stage < 12; ++stage)
+    {
+        aeron_subscription_t *subscription = nullptr;
+        aeron_alloc_fail_after(stage);
+        const int result = aeron_archive_replay(&subscription, m_archive, recording_id, "aeron:ipc", 19621, &params);
+        aeron_alloc_fail_after(-1);
+        EXPECT_EQ(-1, result) << "allocation stage=" << stage;
+        EXPECT_EQ(ENOMEM, aeron_errcode()) << "allocation stage=" << stage;
+        EXPECT_EQ(nullptr, subscription);
+        if (nullptr != subscription) { aeron_subscription_close(subscription, nullptr, nullptr); }
+        ASSERT_EQ_ERR(0, aeron_archive_replay(&subscription, m_archive, recording_id, "aeron:ipc", 19621, &params));
+        consumeMessages(subscription, 20);
+        ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
+    }
+}
+#endif
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+extern "C" int aeron_archive_async_connect_test_response_channel_failure(
+    aeron_archive_context_t *, aeron_subscription_t *, int64_t);
+
+TEST_F(AeronCArchiveTest, asyncResponseChannelCleansOuterAndResolverAllocationFailures)
+{
+    struct ResetFailure { ~ResetFailure() { aeron_alloc_fail_after(-1); } } reset;
+    connect();
+    for (int stage = 0; stage < 2; ++stage)
+    {
+        aeron_subscription_t *subscription = addSubscription("aeron:ipc?alias=response-failure", 19622);
+        ASSERT_NE(nullptr, subscription);
+        EXPECT_EQ(-1, aeron_archive_async_connect_test_response_channel_failure(
+            aeron_archive_get_archive_context(m_archive), subscription, stage));
+        EXPECT_EQ(ENOMEM, aeron_errcode());
+        aeron_subscription_t *retry = addSubscription("aeron:ipc?alias=response-retry", 19622);
+        ASSERT_NE(nullptr, retry);
+        ASSERT_EQ_ERR(0, aeron_subscription_close(retry, nullptr, nullptr));
+        int32_t count = -1;
+        recording_descriptor_consumer_clientd_t clientd;
+        ASSERT_EQ_ERR(0, aeron_archive_list_recording(&count, m_archive, INT64_MAX, recording_descriptor_consumer, &clientd));
+        EXPECT_EQ(0, count);
+    }
+}
+#endif
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+extern "C" void aeron_archive_replay_test_expire_registration(int);
+
+TEST_F(AeronCArchiveTest, replayRegistrationTimeoutCancelsResourcesAndAllowsRetry)
+{
+    struct ResetDeadline { ~ResetDeadline() { aeron_archive_replay_test_expire_registration(0); } } reset;
+    connect();
+    int64_t recording_id, stop_position, halfway_position;
+    recordData(false, &recording_id, &stop_position, &halfway_position, 20);
+    aeron_archive_replay_params_t params;
+    aeron_archive_replay_params_init(&params);
+    params.position = 0;
+    params.length = stop_position;
+    aeron_counters_reader_t *reader = aeron_counters_reader(m_aeron);
+    const auto replay_count = [reader]() {
+        return archiveTestCounterValue(reader, AERON_COUNTER_ARCHIVE_REPLAY_SESSION_COUNT_TYPE_ID, false);
+    };
+    const int64_t baseline = replay_count();
+    for (int phase : {1, 2, 3})
+    {
+        const char *channel = phase == 1 ? "aeron:ipc" :
+            "aeron:udp?control-mode=response|control=localhost:10002";
+        aeron_archive_replay_test_expire_registration(phase);
+        aeron_subscription_t *subscription = nullptr;
+        const int result = aeron_archive_replay(&subscription, m_archive, recording_id, channel, 19623, &params);
+        aeron_archive_replay_test_expire_registration(0);
+        EXPECT_EQ(-1, result) << phase;
+        EXPECT_EQ(ETIMEDOUT, aeron_errcode()) << phase;
+        EXPECT_EQ(nullptr, subscription);
+        const int64_t deadline = aeron_epoch_clock() + 15000;
+        while (replay_count() != baseline && aeron_epoch_clock() < deadline) { idle(); }
+        EXPECT_EQ(baseline, replay_count()) << phase;
+        ASSERT_EQ_ERR(0, aeron_archive_replay(&subscription, m_archive, recording_id, channel, 19623, &params));
+        consumeMessages(subscription, 20);
+        ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
+    }
+}
+#endif
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+TEST_F(AeronCArchiveTest, responseReplayCleansEveryControlChannelBuilderAllocationFailureAndAllowsRetry)
+{
+    struct ResetFailure { ~ResetFailure() { aeron_alloc_fail_after(-1); } } reset;
+    connect();
+    int64_t recording_id, stop_position, halfway_position;
+    recordData(false, &recording_id, &stop_position, &halfway_position, 20);
+    aeron_archive_replay_params_t params;
+    aeron_archive_replay_params_init(&params);
+    params.position = 0;
+    params.length = stop_position;
+    const char *channel = "aeron:udp?control-mode=response|control=localhost:10002";
+    const char *request_channel = aeron_archive_context_get_control_request_channel(
+        aeron_archive_get_archive_context(m_archive));
+    const char *parameters = std::strchr(request_channel, '?');
+    const int parameter_count = parameters == nullptr ? 0 :
+        1 + static_cast<int>(std::count(parameters, parameters + std::strlen(parameters), '|'));
+    for (int stage = 8; stage < 8 + 4 + parameter_count + 3 + 2; ++stage)
+    {
+        aeron_subscription_t *subscription = nullptr;
+        aeron_alloc_fail_after(stage);
+        const int result = aeron_archive_replay(&subscription, m_archive, recording_id, channel, 19624, &params);
+        aeron_alloc_fail_after(-1);
+        EXPECT_EQ(-1, result) << "control setup allocation stage=" << stage;
+        EXPECT_EQ(ENOMEM, aeron_errcode()) << "control setup allocation stage=" << stage;
+        EXPECT_EQ(nullptr, subscription);
+        if (nullptr != subscription) { aeron_subscription_close(subscription, nullptr, nullptr); }
+        ASSERT_EQ_ERR(0, aeron_archive_replay(&subscription, m_archive, recording_id, channel, 19624, &params));
+        consumeMessages(subscription, 20);
+        ASSERT_EQ_ERR(0, aeron_subscription_close(subscription, nullptr, nullptr));
+    }
+}
+#endif
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+TEST(AeronArchiveAsyncConnectFailureTest, initFailuresRetainEveryAcceptedOwnerAndCanRetry)
+{
+    struct ResetFailure { ~ResetFailure() { aeron_alloc_fail_after(-1); } } reset;
+    size_t single_owner_failures = 0;
+    size_t two_owner_failures = 0;
+    size_t successes = 0;
+    for (int stage = 0; stage < 64; ++stage)
+    {
+        aeron_alloc_fail_after(-1);
+        alignas(64) std::array<uint8_t, 4096 + AERON_RB_TRAILER_LENGTH> commands{};
+        alignas(64) std::array<uint8_t, 1024 + AERON_RB_TRAILER_LENGTH> driver{};
+        aeron_mpsc_rb_t command_rb{};
+        aeron_t client{};
+        ASSERT_EQ(0, aeron_mpsc_rb_init(&command_rb, commands.data(), commands.size()));
+        ASSERT_EQ(0, aeron_mpsc_rb_init(&client.conductor.to_driver_buffer, driver.data(), driver.size()));
+        client.conductor.command_rb = &command_rb;
+        aeron_archive_context_t *context = nullptr;
+        ASSERT_EQ(0, aeron_archive_context_init(&context));
+        ASSERT_EQ(0, aeron_archive_context_set_control_request_channel(context, "aeron:udp?endpoint=localhost:8010"));
+        ASSERT_EQ(0, aeron_archive_context_set_control_response_channel(context, "aeron:udp?control-mode=response"));
+        ASSERT_EQ(0, aeron_archive_context_set_recording_events_channel(context, "aeron:ipc"));
+        ASSERT_EQ(0, aeron_archive_context_set_aeron(context, &client));
+        ASSERT_EQ(0, aeron_archive_context_set_idle_strategy(context, aeron_idle_strategy_yielding_idle, nullptr));
+        aeron_archive_async_connect_t *async = nullptr;
+        aeron_alloc_fail_after(stage);
+        const int result = aeron_archive_async_connect(&async, context);
+        const int error = aeron_errcode();
+        aeron_alloc_fail_after(-1);
+        EXPECT_FALSE(aeron_archive_context_get_owns_aeron_client(context));
+        if (result < 0)
+        {
+            EXPECT_EQ(nullptr, async);
+            EXPECT_EQ(ENOMEM, error) << "allocation stage " << stage;
+        }
+        else
+        {
+            ASSERT_NE(nullptr, async);
+            ++successes;
+            ASSERT_EQ(0, aeron_archive_async_connect_delete(async));
+        }
+        size_t accepted = 0;
+        std::pair<aeron_client_conductor_t *, size_t *> state{&client.conductor, &accepted};
+        aeron_mpsc_rb_read(&command_rb,
+            [](int32_t type, const void *payload, size_t length, void *clientd)
+            {
+                ASSERT_EQ(1, type);
+                ASSERT_EQ(sizeof(uintptr_t), length);
+                auto *state = static_cast<std::pair<aeron_client_conductor_t *, size_t *> *>(clientd);
+                auto *owner = reinterpret_cast<aeron_client_registering_resource_t *>(
+                    *static_cast<const uintptr_t *>(payload));
+                bool abandoned;
+                AERON_GET_ACQUIRE(abandoned, owner->archive_abandoned);
+                EXPECT_TRUE(abandoned);
+                EXPECT_EQ(0, owner->command_base.func(state->first, owner));
+                ++*state->second;
+            }, &state, SIZE_MAX);
+        if (result < 0)
+        {
+            single_owner_failures += 1 == accepted;
+            two_owner_failures += 2 == accepted;
+        }
+        EXPECT_EQ(0, aeron_mpsc_rb_size(&command_rb));
+        EXPECT_EQ(0, aeron_mpsc_rb_size(&client.conductor.to_driver_buffer));
+        EXPECT_EQ(0u, client.conductor.registering_resources.length);
+        EXPECT_EQ(nullptr, client.conductor.unlisted_resources);
+        ASSERT_EQ(0, aeron_archive_context_close(context));
+    }
+    EXPECT_GT(single_owner_failures, 0u);
+    EXPECT_GE(two_owner_failures, 5u); // owner allocation, context allocation, and three duplicated channel strings
+    EXPECT_GT(successes, 0u);
+}
+#endif

@@ -77,6 +77,7 @@ static void aeron_archive_dispatch_recording_signal(aeron_archive_t *aeron_archi
 
     aeron_archive_recording_signal_t signal;
 
+    signal.correlation_id = poller->correlation_id;
     signal.control_session_id = poller->control_session_id;
     signal.recording_id = poller->recording_id;
     signal.subscription_id = poller->subscription_id;
@@ -256,8 +257,6 @@ int aeron_archive_initiate_replay_via_response_channel(
     aeron_archive_replay_params_t *params,
     int64_t subscription_id,
     int64_t deadline_ns);
-
-int aeron_archive_channel_with_session_id(char *out, size_t out_len, const char *in, int32_t session_id);
 
 /* **************** */
 
@@ -585,6 +584,7 @@ int aeron_archive_add_recorded_publication(
     const char *channel,
     int32_t stream_id)
 {
+    *publication_p = NULL;
     aeron_async_add_publication_t *async;
     aeron_publication_t *_publication = NULL;
 
@@ -606,6 +606,7 @@ int aeron_archive_add_recorded_publication(
     while (NULL == _publication)
     {
         aeron_archive_idle(aeron_archive);
+        aeron_archive_context_invoke_aeron_client(aeron_archive->ctx);
 
         if (aeron_async_add_publication_poll(&_publication, async) < 0)
         {
@@ -618,6 +619,7 @@ int aeron_archive_add_recorded_publication(
     aeron_publication_constants(_publication, &constants);
     if (constants.original_registration_id != constants.registration_id)
     {
+        aeron_publication_close(_publication, NULL, NULL);
         // not original
         AERON_SET_ERR(-AERON_ERROR_CODE_GENERIC_ERROR, "publication already added for channel=%s streamId=%" PRIi32, channel, stream_id);
         return -1;
@@ -625,7 +627,11 @@ int aeron_archive_add_recorded_publication(
 
     char *recording_channel;
     size_t recording_channel_len = strlen(channel) + 50; // add enough space for an additional session id
-    aeron_alloc((void **)&recording_channel, recording_channel_len);
+    if (aeron_alloc((void **)&recording_channel, recording_channel_len) < 0)
+    {
+        aeron_publication_close(_publication, NULL, NULL);
+        return -1;
+    }
 
     int rc = 0;
 
@@ -656,6 +662,15 @@ int aeron_archive_add_recorded_publication(
     *publication_p = _publication;
 
 cleanup:
+    /* DEV-702: a failed recording request closes the publication it added and keeps the original error */
+    if (rc < 0)
+    {
+        int error_code = aeron_errcode();
+        char error_message[4096];
+        snprintf(error_message, sizeof(error_message), "%s", aeron_errmsg());
+        aeron_publication_close(_publication, NULL, NULL);
+        AERON_SET_ERR(error_code, "%s", error_message);
+    }
     aeron_free(recording_channel);
     return rc;
 }
@@ -666,6 +681,7 @@ int aeron_archive_add_recorded_exclusive_publication(
     const char *channel,
     int32_t stream_id)
 {
+    *exclusive_publication_p = NULL;
     aeron_async_add_exclusive_publication_t *async;
     aeron_exclusive_publication_t *_exclusive_publication = NULL;
 
@@ -687,6 +703,7 @@ int aeron_archive_add_recorded_exclusive_publication(
     while (NULL == _exclusive_publication)
     {
         aeron_archive_idle(aeron_archive);
+        aeron_archive_context_invoke_aeron_client(aeron_archive->ctx);
 
         if (aeron_async_add_exclusive_publication_poll(&_exclusive_publication, async) < 0)
         {
@@ -700,7 +717,11 @@ int aeron_archive_add_recorded_exclusive_publication(
 
     char *recording_channel;
     size_t recording_channel_len = strlen(channel) + 50; // add enough space for an additional session id
-    aeron_alloc((void **)&recording_channel, recording_channel_len);
+    if (aeron_alloc((void **)&recording_channel, recording_channel_len) < 0)
+    {
+        aeron_exclusive_publication_close(_exclusive_publication, NULL, NULL);
+        return -1;
+    }
 
     int rc = 0;
 
@@ -731,6 +752,15 @@ int aeron_archive_add_recorded_exclusive_publication(
     *exclusive_publication_p = _exclusive_publication;
 
 cleanup:
+    /* DEV-702: a failed recording request closes the publication it added and keeps the original error */
+    if (rc < 0)
+    {
+        int error_code = aeron_errcode();
+        char error_message[4096];
+        snprintf(error_message, sizeof(error_message), "%s", aeron_errmsg());
+        aeron_exclusive_publication_close(_exclusive_publication, NULL, NULL);
+        AERON_SET_ERR(error_code, "%s", error_message);
+    }
     aeron_free(recording_channel);
     return rc;
 }
@@ -1077,7 +1107,11 @@ int aeron_archive_stop_recording_publication_constants(
 {
     char *recording_channel;
     size_t recording_channel_len = strlen(constants->channel) + 50; // add enough space for an additional session id
-    aeron_alloc((void **)&recording_channel, recording_channel_len);
+    if (aeron_alloc((void **)&recording_channel, recording_channel_len) < 0)
+    {
+        AERON_APPEND_ERR("%s", "Unable to allocate recording channel");
+        return -1;
+    }
 
     int rc;
 
@@ -1379,6 +1413,80 @@ int aeron_archive_start_replay(
     return rc;
 }
 
+#if defined(AERON_TEST_ALLOC_FAILURES)
+#if defined(AERON_COMPILER_MSVC)
+static __declspec(thread) int aeron_archive_test_expired_registration_phase;
+#else
+static _Thread_local int aeron_archive_test_expired_registration_phase;
+#endif
+void aeron_archive_replay_test_expire_registration(int phase)
+{
+    aeron_archive_test_expired_registration_phase = phase;
+}
+static int64_t aeron_archive_registration_deadline(int64_t deadline, int phase)
+{
+    if (aeron_archive_test_expired_registration_phase == phase)
+    {
+        aeron_archive_test_expired_registration_phase = 0;
+        return 0;
+    }
+    return deadline;
+}
+#else
+#define aeron_archive_registration_deadline(deadline, phase) (deadline)
+#endif
+
+/* DEV-702: a failed replay request stops the replay it started */
+static void aeron_archive_cleanup_failed_replay(aeron_archive_t *archive, int64_t replay_session_id)
+{
+    const int saved_error = aeron_errcode();
+    char saved_message[AERON_ERROR_MAX_TOTAL_LENGTH];
+    snprintf(saved_message, sizeof(saved_message), "%s", aeron_errmsg());
+    const int64_t correlation_id = aeron_archive_next_correlation_id(archive);
+    if (!aeron_archive_proxy_stop_replay(archive->archive_proxy, correlation_id, replay_session_id) ||
+        aeron_archive_poll_for_response(NULL, archive, "AeronArchive::stopReplay", correlation_id) < 0)
+    {
+        char cleanup_message[AERON_ERROR_MAX_TOTAL_LENGTH];
+        snprintf(cleanup_message, sizeof(cleanup_message), "%s", aeron_errmsg());
+        AERON_SET_ERR(saved_error, "%s", saved_message);
+        AERON_APPEND_ERR("failed to stop replay during cleanup: %s", cleanup_message);
+        return;
+    }
+    AERON_SET_ERR(saved_error, "%s", saved_message);
+}
+
+/* DEV-1031: replay registration waits are bounded by the message timeout and cancel the pending registration */
+static void aeron_archive_cancel_pending_registration(
+    aeron_archive_t *archive, int64_t registration_id, bool subscription)
+{
+    const int saved_error = aeron_errcode();
+    char saved_message[AERON_ERROR_MAX_TOTAL_LENGTH];
+    snprintf(saved_message, sizeof(saved_message), "%s", aeron_errmsg());
+    const int64_t deadline_ns = aeron_nano_clock() + archive->ctx->message_timeout_ns;
+    while (true)
+    {
+        const int result = subscription ?
+            aeron_async_remove_subscription(registration_id, archive->ctx->aeron, NULL, NULL) :
+            aeron_async_remove_exclusive_publication(registration_id, archive->ctx->aeron, NULL, NULL);
+        if (result == 0)
+        {
+            aeron_archive_context_invoke_aeron_client(archive->ctx);
+            break;
+        }
+        if (aeron_nano_clock() > deadline_ns)
+        {
+            char cleanup_message[AERON_ERROR_MAX_TOTAL_LENGTH];
+            snprintf(cleanup_message, sizeof(cleanup_message), "%s", aeron_errmsg());
+            AERON_SET_ERR(saved_error, "%s", saved_message);
+            AERON_APPEND_ERR("failed to cancel registration during cleanup: %s", cleanup_message);
+            return;
+        }
+        aeron_archive_context_invoke_aeron_client(archive->ctx);
+        aeron_archive_idle(archive);
+    }
+    AERON_SET_ERR(saved_error, "%s", saved_message);
+}
+
 // called by _replay with the lock already held
 static int aeron_archive_replay_locked(
     aeron_subscription_t **subscription_p,
@@ -1450,61 +1558,57 @@ static int aeron_archive_replay_locked(
         return -1;
     }
 
-    char *replay_channel_with_sid;
+    char *replay_channel_with_sid = NULL;
     size_t replay_channel_with_sid_len = strlen(replay_channel) + 50; // add enough space for an additional session id
-    aeron_alloc((void **)&replay_channel_with_sid, replay_channel_with_sid_len);
-
-    int rc = 0;
-
+    int rc = -1;
+    if (aeron_alloc((void **)&replay_channel_with_sid, replay_channel_with_sid_len) < 0 ||
+        aeron_archive_channel_with_session_id(
+            replay_channel_with_sid, replay_channel_with_sid_len, replay_channel, (int32_t)replay_session_id) < 0)
     {
-        aeron_uri_string_builder_t builder;
-
-        aeron_uri_string_builder_init_on_string(&builder, replay_channel);
-        aeron_uri_string_builder_put_int32(&builder, AERON_URI_SESSION_ID_KEY, (int32_t)replay_session_id);
-        aeron_uri_string_builder_sprint(&builder, replay_channel_with_sid, replay_channel_with_sid_len);
-        aeron_uri_string_builder_close(&builder);
+        AERON_APPEND_ERR("%s", "");
+        goto cleanup;
     }
 
-    aeron_async_add_subscription_t *async_add_subscription;
+    aeron_async_add_subscription_t *async_add_subscription = NULL;
     aeron_subscription_t *subscription = NULL;
-
     if (aeron_async_add_subscription(
-        &async_add_subscription,
-        aeron_archive->ctx->aeron,
-        replay_channel_with_sid,
-        replay_stream_id,
-        NULL,
-        NULL,
-        NULL,
-        NULL) < 0)
+        &async_add_subscription, aeron_archive->ctx->aeron, replay_channel_with_sid,
+        replay_stream_id, NULL, NULL, NULL, NULL) < 0)
     {
         AERON_APPEND_ERR("%s", "");
-        rc = -1;
         goto cleanup;
     }
 
-    if (aeron_async_add_subscription_poll(&subscription, async_add_subscription) < 0)
-    {
-        AERON_APPEND_ERR("%s", "");
-        rc = -1;
-        goto cleanup;
-    }
-
+    const int64_t subscription_id = aeron_async_add_subscription_get_registration_id(async_add_subscription);
+    const int64_t deadline_ns = aeron_archive_registration_deadline(
+        aeron_nano_clock() + aeron_archive->ctx->message_timeout_ns, 1);
     while (NULL == subscription)
     {
-        aeron_archive_idle(aeron_archive);
-
+        if (aeron_nano_clock() > deadline_ns)
+        {
+            AERON_SET_ERR(ETIMEDOUT, "%s", "waiting for replay subscription to be created");
+            aeron_archive_cancel_pending_registration(aeron_archive, subscription_id, true);
+            goto cleanup;
+        }
+        aeron_archive_context_invoke_aeron_client(aeron_archive->ctx);
         if (aeron_async_add_subscription_poll(&subscription, async_add_subscription) < 0)
         {
             AERON_APPEND_ERR("%s", "");
-            rc = -1;
             goto cleanup;
         }
+        if (NULL == subscription)
+        {
+            aeron_archive_idle(aeron_archive);
+        }
     }
-
     *subscription_p = subscription;
+    rc = 0;
 
 cleanup:
+    if (rc < 0)
+    {
+        aeron_archive_cleanup_failed_replay(aeron_archive, replay_session_id);
+    }
     aeron_free(replay_channel_with_sid);
     return rc;
 }
@@ -2302,73 +2406,63 @@ int aeron_archive_replay_via_response_channel(
     aeron_archive_replay_params_t *params)
 {
     int64_t deadline_ns = aeron_nano_clock() + aeron_archive->ctx->message_timeout_ns;
-
-    aeron_async_add_subscription_t *async;
+    aeron_async_add_subscription_t *async = NULL;
     if (aeron_async_add_subscription(
-        &async,
-        aeron_archive->ctx->aeron,
-        replay_channel,
-        replay_stream_id,
-        NULL, NULL, NULL, NULL) < 0)
+        &async, aeron_archive->ctx->aeron, replay_channel, replay_stream_id, NULL, NULL, NULL, NULL) < 0)
     {
         AERON_APPEND_ERR("%s", "");
         return -1;
     }
-
-    int64_t subscription_id = aeron_async_add_subscription_get_registration_id(async);
-
+    const int64_t subscription_id = aeron_async_add_subscription_get_registration_id(async);
     aeron_subscription_t *replay_subscription = NULL;
-    if (aeron_async_add_subscription_poll(&replay_subscription, async) < 0)
-    {
-        AERON_APPEND_ERR("%s", "");
-        return -1;
-    }
-
+    deadline_ns = aeron_archive_registration_deadline(deadline_ns, 2);
     while (NULL == replay_subscription)
     {
         if (aeron_nano_clock() > deadline_ns)
         {
             AERON_SET_ERR(ETIMEDOUT, "%s", "waiting for subscription to be created");
+            aeron_archive_cancel_pending_registration(aeron_archive, subscription_id, true);
             return -1;
         }
-
-        aeron_archive_idle(aeron_archive);
-
+        aeron_archive_context_invoke_aeron_client(aeron_archive->ctx);
         if (aeron_async_add_subscription_poll(&replay_subscription, async) < 0)
         {
             AERON_APPEND_ERR("%s", "");
             return -1;
         }
+        if (NULL == replay_subscription)
+        {
+            aeron_archive_idle(aeron_archive);
+        }
     }
-
+    int64_t replay_session_id = AERON_NULL_VALUE;
     if (aeron_archive_initiate_replay_via_response_channel(
-        NULL,
-        aeron_archive,
-        recording_id,
-        replay_channel,
-        replay_stream_id,
-        params,
-        subscription_id,
-        deadline_ns) < 0)
+        &replay_session_id, aeron_archive, recording_id, replay_channel, replay_stream_id,
+        params, subscription_id, deadline_ns) < 0)
     {
         AERON_APPEND_ERR("%s", "");
-        return -1;
+        goto cleanup;
     }
-
     while (!aeron_subscription_is_connected(replay_subscription))
     {
         if (aeron_nano_clock() > deadline_ns)
         {
             AERON_SET_ERR(ETIMEDOUT, "%s", "waiting for subscription to be connected");
-            return -1;
+            goto cleanup;
         }
-
+        aeron_archive_context_invoke_aeron_client(aeron_archive->ctx);
         aeron_archive_idle(aeron_archive);
     }
-
     *subscription_p = replay_subscription;
-
     return 0;
+
+cleanup:
+    aeron_archive_cancel_pending_registration(aeron_archive, subscription_id, true);
+    if (AERON_NULL_VALUE != replay_session_id)
+    {
+        aeron_archive_cleanup_failed_replay(aeron_archive, replay_session_id);
+    }
+    return -1;
 }
 
 int aeron_archive_start_replay_via_response_channel(
@@ -2416,6 +2510,7 @@ int aeron_archive_initiate_replay_via_response_channel(
 {
     char *control_request_channel = NULL;
     int rc = -1;
+    int64_t pending_publication_id = AERON_NULL_VALUE;
 
     // acquire a replay token, and load it up into a copy of the params
     aeron_archive_replay_params_t response_channel_replay_params;
@@ -2445,11 +2540,17 @@ int aeron_archive_initiate_replay_via_response_channel(
     // update the control request channel uri with the subscription id of the response channel
     // add enough space for an additional k/v pairs:
     size_t control_request_channel_len = strlen(aeron_archive->ctx->control_request_channel) + 100;
-    aeron_alloc((void **)&control_request_channel, control_request_channel_len);
+    if (aeron_alloc((void **)&control_request_channel, control_request_channel_len) < 0)
+    {
+        AERON_APPEND_ERR("%s", "Unable to allocate replay control request channel");
+        goto cleanup;
+    }
 
     aeron_uri_string_builder_t builder;
 
     bool failure = aeron_uri_string_builder_init_on_string(&builder, aeron_archive->ctx->control_request_channel) < 0 ||
+        /* DEV-1032: the control request channel drops any session-id, as Java replayViaResponseChannel does */
+        aeron_uri_string_builder_put(&builder, AERON_URI_SESSION_ID_KEY, NULL) < 0 ||
         aeron_uri_string_builder_put(&builder, AERON_URI_TERM_OFFSET_KEY, NULL) < 0 ||
         aeron_uri_string_builder_put(&builder, AERON_URI_TERM_ID_KEY, NULL) < 0 ||
         aeron_uri_string_builder_put(&builder, AERON_URI_INITIAL_TERM_ID_KEY, NULL) < 0 ||
@@ -2479,14 +2580,10 @@ int aeron_archive_initiate_replay_via_response_channel(
     }
 
     int64_t publication_id = aeron_async_add_exclusive_publication_get_registration_id(async);
+    pending_publication_id = publication_id;
 
-    aeron_exclusive_publication_t *exclusive_publication;
-    if (aeron_async_add_exclusive_publication_poll(&exclusive_publication, async) < 0)
-    {
-        AERON_APPEND_ERR("%s", "");
-        goto cleanup;
-    }
-
+    aeron_exclusive_publication_t *exclusive_publication = NULL;
+    deadline_ns = aeron_archive_registration_deadline(deadline_ns, 3);
     while (NULL == exclusive_publication)
     {
         if (aeron_nano_clock() > deadline_ns)
@@ -2494,15 +2591,19 @@ int aeron_archive_initiate_replay_via_response_channel(
             AERON_SET_ERR(ETIMEDOUT, "%s", "waiting for publication to be created");
             goto cleanup;
         }
-
-        aeron_archive_idle(aeron_archive);
-
+        aeron_archive_context_invoke_aeron_client(aeron_archive->ctx);
         if (aeron_async_add_exclusive_publication_poll(&exclusive_publication, async) < 0)
         {
             AERON_APPEND_ERR("%s", "");
+            pending_publication_id = AERON_NULL_VALUE;
             goto cleanup;
         }
+        if (NULL == exclusive_publication)
+        {
+            aeron_archive_idle(aeron_archive);
+        }
     }
+    pending_publication_id = AERON_NULL_VALUE;
 
     // create a (short-lived) proxy based on the exclusive publication just created
     aeron_archive_proxy_t archive_proxy;
@@ -2535,12 +2636,21 @@ int aeron_archive_initiate_replay_via_response_channel(
             goto cleanup_proxy;
         }
 
+        aeron_archive_context_invoke_aeron_client(aeron_archive->ctx);
         aeron_archive_idle(aeron_archive);
     }
 
-    int64_t *pub_limit_counter = aeron_counters_reader_addr(counters_reader, pub_limit_counter_id);
+    /* DEV-702: a missing publication-limit counter fails the call */
+    if (pub_limit_counter_id < 0)
+    {
+        AERON_SET_ERR(EINVAL, "%s", "replay publication limit counter is unavailable");
+        goto cleanup_proxy;
+    }
+    volatile int64_t *pub_limit_counter = aeron_counters_reader_addr(counters_reader, pub_limit_counter_id);
 
-    while (0 == *pub_limit_counter)
+    int64_t publication_limit;
+    AERON_GET_ACQUIRE(publication_limit, *pub_limit_counter);
+    while (0 == publication_limit)
     {
         if (aeron_nano_clock() > deadline_ns)
         {
@@ -2548,7 +2658,9 @@ int aeron_archive_initiate_replay_via_response_channel(
             goto cleanup_proxy;
         }
 
+        aeron_archive_context_invoke_aeron_client(aeron_archive->ctx);
         aeron_archive_idle(aeron_archive);
+        AERON_GET_ACQUIRE(publication_limit, *pub_limit_counter);
     }
 
     // using the newly created proxy (based on the newly created exclusive publisher), send the replay request
@@ -2582,6 +2694,10 @@ cleanup_proxy:
     aeron_archive_proxy_close(&archive_proxy);
 
 cleanup:
+    if (AERON_NULL_VALUE != pending_publication_id)
+    {
+        aeron_archive_cancel_pending_registration(aeron_archive, pending_publication_id, false);
+    }
     if (NULL != control_request_channel)
     {
         aeron_free(control_request_channel);

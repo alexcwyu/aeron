@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <errno.h>
+#include <stdio.h>
 #include "aeron_archive.h"
 #include "aeron_archive_async_connect.h"
 #include "aeron_archive_client.h"
@@ -25,6 +27,7 @@
 #include "aeron_archive_proxy.h"
 
 #include "aeron_alloc.h"
+#include "aeron_client_conductor.h"
 #include "util/aeron_error.h"
 #include "uri/aeron_uri_string_builder.h"
 
@@ -98,7 +101,7 @@ int aeron_archive_async_connect(aeron_archive_async_connect_t **async, aeron_arc
         NULL) < 0)
     {
         AERON_APPEND_ERR("%s", "");
-        return -1;
+        goto error;
     }
 
     int64_t subscription_id = aeron_async_add_subscription_get_registration_id(async_add_subscription);
@@ -106,7 +109,7 @@ int aeron_archive_async_connect(aeron_archive_async_connect_t **async, aeron_arc
     if (aeron_archive_check_and_setup_response_channel(ctx, subscription_id) < 0)
     {
         AERON_APPEND_ERR("%s", "");
-        return -1;
+        goto error;
     }
 
     if (aeron_async_add_exclusive_publication(
@@ -116,7 +119,7 @@ int aeron_archive_async_connect(aeron_archive_async_connect_t **async, aeron_arc
         ctx->control_request_stream_id) < 0)
     {
         AERON_APPEND_ERR("%s", "");
-        return -1;
+        goto error;
     }
 
     aeron_archive_async_connect_t *_async = NULL;
@@ -124,7 +127,7 @@ int aeron_archive_async_connect(aeron_archive_async_connect_t **async, aeron_arc
     if (aeron_alloc((void **)&_async, sizeof(aeron_archive_async_connect_t)) < 0)
     {
         AERON_APPEND_ERR("%s", "Unable to allocate aeron_archive_async_connect_t");
-        return -1;
+        goto error;
     }
 
     _async->state = ADD_PUBLICATION;
@@ -133,7 +136,7 @@ int aeron_archive_async_connect(aeron_archive_async_connect_t **async, aeron_arc
     {
         AERON_APPEND_ERR("%s", "");
         aeron_free(_async);
-        return -1;
+        goto error;
     }
 
     // Now that we've copied the original context into the _async->ctx, the original ctx no longer owns the aeron client.
@@ -154,6 +157,12 @@ int aeron_archive_async_connect(aeron_archive_async_connect_t **async, aeron_arc
     *async = _async;
 
     return 0;
+
+error:
+    /* DEV-697: a failed init hands its accepted pending registrations to the conductor to release */
+    aeron_client_conductor_archive_abandon_resource(async_add_subscription);
+    aeron_client_conductor_archive_abandon_resource(async_add_exclusive_publication);
+    return -1;
 }
 
 int aeron_archive_async_connect_poll(aeron_archive_t **aeron_archive, aeron_archive_async_connect_t *async)
@@ -264,13 +273,18 @@ int aeron_archive_async_connect_poll(aeron_archive_t **aeron_archive, aeron_arch
 
         aeron_subscription_constants(async->subscription, &constants);
         size_t control_response_channel_len = strlen(constants.channel) + AERON_CLIENT_MAX_LOCAL_ADDRESS_STR_LEN;
-        aeron_alloc((void **)&control_response_channel, control_response_channel_len);
+        if (aeron_alloc((void **)&control_response_channel, control_response_channel_len) < 0)
+        {
+            AERON_APPEND_ERR("%s", "Unable to allocate control response channel");
+            goto cleanup;
+        }
 
         if (aeron_subscription_try_resolve_channel_endpoint_port(
             async->subscription,
             control_response_channel,
             control_response_channel_len) < 0)
         {
+            aeron_free(control_response_channel);
             AERON_APPEND_ERR("%s", "");
             goto cleanup;
         }
@@ -420,9 +434,13 @@ int aeron_archive_async_connect_poll(aeron_archive_t **aeron_archive, aeron_arch
     return 0;
 
 cleanup:
-
-    aeron_archive_async_connect_delete(async);
-
+    {
+        const int saved_error = aeron_errcode();
+        char saved_message[AERON_ERROR_MAX_TOTAL_LENGTH];
+        snprintf(saved_message, sizeof(saved_message), "%s", aeron_errmsg());
+        aeron_archive_async_connect_delete(async);
+        AERON_SET_ERR(saved_error, "%s", saved_message);
+    }
     return -1;
 }
 
@@ -476,6 +494,7 @@ int aeron_archive_async_connect_transition_to_done(aeron_archive_t **aeron_archi
         AERON_ARCHIVE_RECORDING_DESCRIPTOR_POLLER_FRAGMENT_LIMIT_DEFAULT) < 0)
     {
         AERON_APPEND_ERR("%s", "");
+        aeron_archive_async_connect_delete(async);
         return -1;
     }
 
@@ -490,6 +509,7 @@ int aeron_archive_async_connect_transition_to_done(aeron_archive_t **aeron_archi
     {
         AERON_APPEND_ERR("%s", "");
         aeron_archive_recording_descriptor_poller_close(recording_descriptor_poller);
+        aeron_archive_async_connect_delete(async);
         return -1;
     }
 
@@ -521,6 +541,11 @@ int aeron_archive_async_connect_transition_to_done(aeron_archive_t **aeron_archi
         async->ctx = NULL;
     }
 
+    if (rc < 0)
+    {
+        aeron_archive_recording_descriptor_poller_close(recording_descriptor_poller);
+        aeron_archive_recording_subscription_descriptor_poller_close(recording_subscription_descriptor_poller);
+    }
     aeron_archive_async_connect_delete(async);
 
     return rc;
@@ -528,15 +553,16 @@ int aeron_archive_async_connect_transition_to_done(aeron_archive_t **aeron_archi
 
 int aeron_archive_async_connect_delete(aeron_archive_async_connect_t *async)
 {
+    /* DEV-697: a pending registration is abandoned to the conductor instead of cancelled from the caller */
     if (NULL != async->async_add_subscription)
     {
-        aeron_async_add_subscription_cancel(async->aeron, async->async_add_subscription);
+        aeron_client_conductor_archive_abandon_resource(async->async_add_subscription);
         async->async_add_subscription = NULL;
     }
 
     if (NULL != async->async_add_exclusive_publication)
     {
-        aeron_async_add_exclusive_publication_cancel(async->aeron, async->async_add_exclusive_publication);
+        aeron_client_conductor_archive_abandon_resource(async->async_add_exclusive_publication);
         async->async_add_exclusive_publication = NULL;
     }
 
@@ -580,3 +606,43 @@ int aeron_archive_async_connect_delete(aeron_archive_async_connect_t *async)
 
     return 0;
 }
+
+#if defined(AERON_TEST_ALLOC_FAILURES)
+int aeron_archive_async_connect_test_transition_failure(int64_t allocation_stage)
+{
+    aeron_archive_async_connect_t *async = NULL;
+    if (aeron_alloc((void **)&async, sizeof(*async)) < 0) { return -2; }
+    if (aeron_archive_context_init(&async->ctx) < 0)
+    {
+        aeron_free(async);
+        return -2;
+    }
+    aeron_archive_t *archive = NULL;
+    aeron_alloc_fail_after(allocation_stage);
+    int result = aeron_archive_async_connect_transition_to_done(&archive, async, 1);
+    aeron_alloc_fail_after(-1);
+    return result;
+}
+
+int aeron_archive_async_connect_test_response_channel_failure(
+    aeron_archive_context_t *context, aeron_subscription_t *subscription, int64_t allocation_stage)
+{
+    aeron_archive_async_connect_t *async = NULL;
+    if (aeron_alloc((void **)&async, sizeof(*async)) < 0) { return -2; }
+    if (aeron_archive_context_duplicate(&async->ctx, context) < 0)
+    {
+        aeron_free(async);
+        return -2;
+    }
+    async->ctx->owns_aeron_client = false;
+    async->aeron = context->aeron;
+    async->subscription = subscription;
+    async->deadline_ns = aeron_nano_clock() + context->message_timeout_ns;
+    async->state = SEND_CONNECT_REQUEST;
+    aeron_archive_t *archive = NULL;
+    aeron_alloc_fail_after(allocation_stage);
+    const int result = aeron_archive_async_connect_poll(&archive, async);
+    aeron_alloc_fail_after(-1);
+    return result;
+}
+#endif

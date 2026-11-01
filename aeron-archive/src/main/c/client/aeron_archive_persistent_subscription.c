@@ -22,6 +22,7 @@
 #include "aeron_archive.h"
 #include "aeron_archive_persistent_subscription.h"
 #include "aeron_archive_context.h"
+#include "aeron_archive_client.h"
 #include "aeron_counter.h"
 #include "aeron_fragment_assembler.h"
 #include "aeron_subscription.h"
@@ -138,18 +139,19 @@ int aeron_archive_persistent_subscription_context_close(aeron_archive_persistent
 
 static int aeron_archive_persistent_subscription_set_string(char **ptr, const char *val)
 {
-    free(*ptr);
-    *ptr = NULL;
-
+    char *replacement = NULL;
     if (NULL != val)
     {
-        *ptr = strdup(val);
-        if (NULL == *ptr)
+        const size_t length = strlen(val) + 1;
+        if (aeron_alloc((void **)&replacement, length) < 0)
         {
-            AERON_SET_ERR(errno, "%s", "Failed to duplicate string");
+            AERON_APPEND_ERR("%s", "Failed to duplicate string");
             return -1;
         }
+        memcpy(replacement, val, length);
     }
+    aeron_free(*ptr);
+    *ptr = replacement;
 
     return 0;
 }
@@ -746,6 +748,12 @@ static void aeron_archive_persistent_subscription_clean_up_replay_subscription(
             persistent_subscription->add_replay_subscription);
     }
 
+    /* DEV-702: the retained replay image is released before its subscription is closed */
+    if (NULL != persistent_subscription->replay_image)
+    {
+        aeron_image_release(persistent_subscription->replay_image);
+        persistent_subscription->replay_image = NULL;
+    }
     if (NULL != persistent_subscription->replay_subscription)
     {
         aeron_subscription_close(persistent_subscription->replay_subscription, NULL, NULL);
@@ -766,6 +774,12 @@ static void aeron_archive_persistent_subscription_clean_up_live_subscription(
             persistent_subscription->add_live_subscription);
     }
 
+    /* DEV-702: the retained live image is released before its subscription is closed */
+    if (NULL != persistent_subscription->live_image)
+    {
+        aeron_image_release(persistent_subscription->live_image);
+        persistent_subscription->live_image = NULL;
+    }
     if (NULL != persistent_subscription->live_subscription)
     {
         aeron_subscription_close(persistent_subscription->live_subscription, NULL, NULL);
@@ -965,6 +979,8 @@ int aeron_archive_persistent_subscription_create(
         return -1;
     }
 
+    *persistent_subscription = NULL;
+
     if (aeron_archive_persistent_subscription_context_conclude(context) < 0)
     {
         AERON_APPEND_ERR("%s", "");
@@ -1064,6 +1080,8 @@ int aeron_archive_persistent_subscription_create(
     return 0;
 
 error:
+    /* DEV-702: a failed create destroys the async archive client it already built */
+    aeron_archive_async_client_destroy(_persistent_subscription->archive);
     aeron_image_fragment_assembler_delete(_persistent_subscription->uncontrolled_assembler);
     aeron_image_controlled_fragment_assembler_delete(_persistent_subscription->assembler);
     aeron_free(_persistent_subscription);
@@ -1220,26 +1238,19 @@ static bool aeron_archive_persistent_subscription_validate_descriptor(
             return false;
         }
 
+        /* DEV-702: a stop position behind the live position is a terminal error */
         if (AERON_NULL_VALUE != req->stop_position &&
             persistent_subscription->last_observed_live_position > req->stop_position)
         {
             aeron_archive_persistent_subscription_transition(persistent_subscription, FAILED);
 
-            if (NULL != persistent_subscription->listener.on_error)
-            {
-                char message[256];
-                snprintf(message, sizeof(message),
-                    "recording %" PRIi64 " stopped at position=%" PRIi64
-                    " which is earlier than last observed live position=%" PRIi64,
-                    persistent_subscription->context->recording_id,
-                    req->stop_position,
-                    persistent_subscription->last_observed_live_position);
-
-                persistent_subscription->listener.on_error(
-                    persistent_subscription->listener.clientd,
-                    EINVAL,
-                    message);
-            }
+            char message[256];
+            snprintf(message, sizeof(message),
+                "recording %" PRIi64 " stopped at position=%" PRIi64
+                " which is earlier than last observed live position=%" PRIi64,
+                persistent_subscription->context->recording_id,
+                req->stop_position, persistent_subscription->last_observed_live_position);
+            aeron_archive_persistent_subscription_on_terminal_error(persistent_subscription, EINVAL, message);
 
             return false;
         }
@@ -1447,25 +1458,23 @@ static int aeron_archive_persistent_subscription_await_replay_response(
 
     if (persistent_subscription->replay_channel_type == REPLAY_CHANNEL_SESSION_SPECIFIC)
     {
-        aeron_uri_string_builder_t builder;
-        if (aeron_uri_string_builder_init_on_string(&builder, persistent_subscription->replay_channel_uri) < 0)
-        {
-            AERON_APPEND_ERR("%s", "Failed to parse replay_channel_uri");
-            aeron_archive_persistent_subscription_transition(persistent_subscription, FAILED);
-            return 1;
-        }
-
-        aeron_uri_string_builder_put_int32(
-            &builder,
-            AERON_URI_SESSION_ID_KEY,
+        /* DEV-702: parsing, session-id insertion and printing must all succeed before subscribing. */
+        const int sprint_result = aeron_archive_channel_with_session_id(
+            persistent_subscription->replay_channel_uri,
+            sizeof(persistent_subscription->replay_channel_uri),
+            persistent_subscription->replay_channel_uri,
             (int32_t)persistent_subscription->replay_session_id);
 
-        aeron_uri_string_builder_sprint(
-            &builder,
-            persistent_subscription->replay_channel_uri,
-            sizeof(persistent_subscription->replay_channel_uri));
-
-        aeron_uri_string_builder_close(&builder);
+        if (sprint_result < 0)
+        {
+            AERON_APPEND_ERR("%s", "Failed to build replay_channel_uri");
+            aeron_archive_persistent_subscription_transition(persistent_subscription, FAILED);
+            aeron_archive_persistent_subscription_on_terminal_error(
+                persistent_subscription,
+                aeron_archive_persistent_subscription_errcode(),
+                aeron_errmsg());
+            return 1;
+        }
 
         aeron_archive_persistent_subscription_transition(persistent_subscription, ADD_REPLAY_SUBSCRIPTION);
     }
@@ -2194,6 +2203,7 @@ static int aeron_archive_persistent_subscription_await_live(
         if (aeron_subscription_image_count(persistent_subscription->live_subscription) > 0)
         {
             aeron_image_t *image = aeron_subscription_image_at_index(persistent_subscription->live_subscription, 0);
+            persistent_subscription->live_image = image;
             int64_t live_position = aeron_image_position(image);
             aeron_archive_persistent_subscription_advance_last_observed_live_position(persistent_subscription, live_position);
 

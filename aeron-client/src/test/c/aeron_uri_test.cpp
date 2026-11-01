@@ -629,9 +629,8 @@ TEST_F(UriStringBuilderTest, overflow)
     EXPECT_EQ(0, aeron_uri_string_builder_put(&m_builder, "param1", "value1"));
     EXPECT_EQ(0, aeron_uri_string_builder_put(&m_builder, "param2", "value2"));
 
-    EXPECT_EQ(0, aeron_uri_string_builder_sprint(&m_builder, out_buff, 20));
-
-    EXPECT_STREQ("aeron:udp?param1=va", out_buff);
+    /* DEV-695: the build-owned builder reports a truncated print as an error instead of success */
+    EXPECT_EQ(-1, aeron_uri_string_builder_sprint(&m_builder, out_buff, 20));
 }
 
 TEST_F(UriStringBuilderTest, badCharacters)

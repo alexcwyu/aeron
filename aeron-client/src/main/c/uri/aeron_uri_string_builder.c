@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <inttypes.h>
 
@@ -29,7 +30,11 @@ aeron_uri_string_builder_entry_t;
 
 int aeron_uri_string_builder_init_new(aeron_uri_string_builder_t *builder)
 {
-    aeron_str_to_ptr_hash_map_init(&builder->params, 64, AERON_MAP_DEFAULT_LOAD_FACTOR);
+    builder->closed = true;
+    if (aeron_str_to_ptr_hash_map_init(&builder->params, 64, AERON_MAP_DEFAULT_LOAD_FACTOR) < 0)
+    {
+        return -1;
+    }
 
     builder->closed = false;
 
@@ -44,12 +49,19 @@ static int aeron_uri_string_builder_params_func(void *clientd, const char *key, 
 int aeron_uri_string_builder_init_on_string(aeron_uri_string_builder_t *builder, const char *uri)
 {
     int rc = 0;
-    aeron_uri_string_builder_init_new(builder);
+    if (aeron_uri_string_builder_init_new(builder) < 0)
+    {
+        return -1;
+    }
 
     size_t uri_length = strlen(uri);
 
     char *buffer;
-    aeron_alloc((void **)&buffer, uri_length + 1);
+    if (aeron_alloc((void **)&buffer, uri_length + 1) < 0)
+    {
+        aeron_uri_string_builder_close(builder);
+        return -1;
+    }
     strncpy(buffer, uri, uri_length + 1);
 
     char *ptr = buffer;
@@ -67,7 +79,7 @@ int aeron_uri_string_builder_init_on_string(aeron_uri_string_builder_t *builder,
         // replace ':' after prefix with NULL character
         *end_ptr = '\0';
 
-        aeron_uri_string_builder_put(builder, AERON_URI_STRING_BUILDER_PREFIX_KEY, ptr);
+        if (aeron_uri_string_builder_put(builder, AERON_URI_STRING_BUILDER_PREFIX_KEY, ptr) < 0) { goto error_cleanup; }
 
         // move ptr past the prefix
         ptr = end_ptr + 1;
@@ -92,7 +104,7 @@ int aeron_uri_string_builder_init_on_string(aeron_uri_string_builder_t *builder,
         *end_ptr = '\0';
     }
 
-    aeron_uri_string_builder_put(builder, AERON_URI_STRING_BUILDER_MEDIA_KEY, ptr);
+    if (aeron_uri_string_builder_put(builder, AERON_URI_STRING_BUILDER_MEDIA_KEY, ptr) < 0) { goto error_cleanup; }
 
     if (NULL == end_ptr)
     {
@@ -185,7 +197,10 @@ int aeron_uri_string_builder_put(aeron_uri_string_builder_t *builder, const char
     size_t value_len = strlen(value);
 
     // entry struct + key string + value string (plus trailing '\0' for both strings
-    aeron_alloc((void **)&entry, sizeof(aeron_uri_string_builder_entry_t) + key_len + 1 + value_len + 1);
+    if (aeron_alloc((void **)&entry, sizeof(aeron_uri_string_builder_entry_t) + key_len + 1 + value_len + 1) < 0)
+    {
+        return -1;
+    }
 
     entry->key = ((const char *)entry + sizeof(aeron_uri_string_builder_entry_t));
     entry->value = entry->key + key_len + 1;
@@ -193,7 +208,12 @@ int aeron_uri_string_builder_put(aeron_uri_string_builder_t *builder, const char
     strncpy((char *)entry->key, key, key_len + 1);
     strncpy((char *)entry->value, value, value_len + 1);
 
-    return aeron_str_to_ptr_hash_map_put(&builder->params, entry->key, key_len, entry);
+    if (aeron_str_to_ptr_hash_map_put(&builder->params, entry->key, key_len, entry) < 0)
+    {
+        aeron_free(entry);
+        return -1;
+    }
+    return 0;
 }
 
 int aeron_uri_string_builder_put_int32(aeron_uri_string_builder_t *builder, const char *key, int32_t value)
@@ -250,13 +270,27 @@ static void aeron_uri_string_builder_print(void *clientd, const char *key, size_
         return;
     }
 
+    if (ctx->offset >= ctx->buffer_len - 1)
+    {
+        ctx->result = -1;
+        AERON_SET_ERR(ENOSPC, "uri output buffer too small, length: %" PRIu64, (uint64_t)ctx->buffer_len);
+        return;
+    }
+
     int result = snprintf(
         ctx->buffer + ctx->offset, ctx->buffer_len - ctx->offset, "%s%s=%s", ctx->delimiter, entry->key, entry->value);
 
     if (result < 0)
     {
-        ctx->result = result;
-        AERON_SET_ERR(result, "Failed to print next uri item: %s", entry->key);
+        ctx->result = -1;
+        AERON_SET_ERR(EINVAL, "Failed to print next uri item: %s", entry->key);
+        return;
+    }
+    if ((size_t)result >= ctx->buffer_len - ctx->offset)
+    {
+        ctx->offset = ctx->buffer_len - 1;
+        ctx->result = -1;
+        AERON_SET_ERR(ENOSPC, "uri output buffer too small, length: %" PRIu64, (uint64_t)ctx->buffer_len);
         return;
     }
 
@@ -264,8 +298,15 @@ static void aeron_uri_string_builder_print(void *clientd, const char *key, size_
     ctx->delimiter = "|";
 }
 
+/* DEV-701: truncation is -1/ENOSPC and a closed builder is -1 */
 int aeron_uri_string_builder_sprint(aeron_uri_string_builder_t *builder, char *buffer, size_t buffer_len)
 {
+    if (NULL == builder || NULL == buffer || 0 == buffer_len || builder->closed)
+    {
+        AERON_SET_ERR(EINVAL, "%s", "uri builder and nonempty output buffer must be valid");
+        return -1;
+    }
+
     aeron_uri_string_builder_print_context_t ctx;
 
     ctx.buffer = buffer;
@@ -286,7 +327,12 @@ int aeron_uri_string_builder_sprint(aeron_uri_string_builder_t *builder, char *b
         int result = snprintf(ctx.buffer + ctx.offset, ctx.buffer_len - ctx.offset, "%s:", entry->value);
         if (result < 0)
         {
-            AERON_SET_ERR(result, "Failed to print uri prefix: %s", entry->value);
+            AERON_SET_ERR(EINVAL, "Failed to print uri prefix: %s", entry->value);
+            return -1;
+        }
+        if ((size_t)result >= ctx.buffer_len - ctx.offset)
+        {
+            AERON_SET_ERR(ENOSPC, "uri output buffer too small, length: %" PRIu64, (uint64_t)ctx.buffer_len);
             return -1;
         }
 
@@ -307,7 +353,12 @@ int aeron_uri_string_builder_sprint(aeron_uri_string_builder_t *builder, char *b
     int result = snprintf(ctx.buffer + ctx.offset, ctx.buffer_len - ctx.offset, "aeron:%s", entry->value);
     if (result < 0)
     {
-        AERON_SET_ERR(result, "Failed to print uri media: %s", entry->value);
+        AERON_SET_ERR(EINVAL, "Failed to print uri media: %s", entry->value);
+        return -1;
+    }
+    if ((size_t)result >= ctx.buffer_len - ctx.offset)
+    {
+        AERON_SET_ERR(ENOSPC, "uri output buffer too small, length: %" PRIu64, (uint64_t)ctx.buffer_len);
         return -1;
     }
 

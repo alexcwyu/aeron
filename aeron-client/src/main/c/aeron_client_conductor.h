@@ -110,6 +110,10 @@ typedef struct aeron_client_registering_resource_stct
     counter;
     volatile aeron_client_registration_status_t registration_status;
     aeron_client_managed_resource_type_t type;
+    /* DEV-697: the archive client abandons a pending registration through this release/acquire flag */
+    volatile bool archive_abandoned;
+    bool driver_command_sent;
+    struct aeron_client_registering_resource_stct *unlisted_next;
 }
 aeron_client_registering_resource_t;
 
@@ -214,6 +218,8 @@ typedef struct aeron_client_conductor_stct
     }
     registering_resources;
 
+    aeron_client_registering_resource_t *unlisted_resources;
+
     struct heartbeat_timestamp_stct
     {
         int64_t *addr;
@@ -265,6 +271,10 @@ aeron_client_conductor_t;
 int aeron_client_conductor_init(aeron_client_conductor_t *conductor, aeron_context_t *context);
 int aeron_client_conductor_do_work(aeron_client_conductor_t *conductor);
 void aeron_client_conductor_on_close(aeron_client_conductor_t *conductor);
+
+/* Transfers an unpolled archive subscription/exclusive-publication owner to the conductor.
+ * The caller must not access the owner after this call or race it with polling/cancellation. */
+void aeron_client_conductor_archive_abandon_resource(aeron_client_registering_resource_t *resource);
 
 int aeron_client_conductor_async_add_publication(
     aeron_async_add_publication_t **async, aeron_client_conductor_t *conductor, const char *uri, int32_t stream_id);

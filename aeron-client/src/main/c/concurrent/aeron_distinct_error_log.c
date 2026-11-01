@@ -79,10 +79,12 @@ void aeron_distinct_error_log_close(aeron_distinct_error_log_t *log)
 static aeron_distinct_observation_t *aeron_distinct_error_log_find_observation(
     aeron_distinct_observation_t *observations, size_t num_observations, int error_code, const char *description)
 {
+    /* DEV-1030: a longer description sharing a recorded prefix is distinct, as Java compares whole messages */
     for (size_t i = 0; i < num_observations; i++)
     {
         if (observations[i].error_code == error_code &&
-            strncmp(observations[i].description, description, observations[i].description_length) == 0)
+            strncmp(observations[i].description, description, observations[i].description_length) == 0 &&
+            '\0' == description[observations[i].description_length])
         {
             return &observations[i];
         }
@@ -128,6 +130,7 @@ static aeron_distinct_observation_t *aeron_distinct_error_log_new_observation(
         aeron_distinct_error_log_observation_list_alloc(&new_list, num_observations + 1) < 0 ||
         aeron_alloc((void **)&new_description, description_length + 1) < 0)
     {
+        aeron_free(new_list);
         return NULL;
     }
 
@@ -205,14 +208,19 @@ int aeron_distinct_error_log_record(aeron_distinct_error_log_t *log, int error_c
 
 bool aeron_error_log_exists(const uint8_t *buffer, size_t buffer_size)
 {
+    if (buffer_size < AERON_ERROR_LOG_HEADER_LENGTH)
+    {
+        return false;
+    }
     aeron_error_log_entry_t *entry = (aeron_error_log_entry_t *)buffer;
     int32_t length;
 
     AERON_GET_ACQUIRE(length, entry->length);
 
-    return 0 != length;
+    return length >= (int32_t)AERON_ERROR_LOG_HEADER_LENGTH;
 }
 
+/* DEV-701: a short or negative length ends the read and an oversized prefix is clamped */
 size_t aeron_error_log_read(
     const uint8_t *buffer,
     size_t buffer_size,
@@ -223,13 +231,13 @@ size_t aeron_error_log_read(
     size_t entries = 0;
     size_t offset = 0;
 
-    while (offset < buffer_size)
+    while (buffer_size - offset >= AERON_ERROR_LOG_HEADER_LENGTH)
     {
         aeron_error_log_entry_t *entry = (aeron_error_log_entry_t *)(buffer + offset);
         int32_t length;
 
         AERON_GET_ACQUIRE(length, entry->length);
-        if (0 == length)
+        if (length < (int32_t)AERON_ERROR_LOG_HEADER_LENGTH)
         {
             break;
         }
@@ -246,11 +254,17 @@ size_t aeron_error_log_read(
                 entry->first_observation_timestamp,
                 last_observation_timestamp,
                 (const char *)(buffer + offset + AERON_ERROR_LOG_HEADER_LENGTH),
-                length - AERON_ERROR_LOG_HEADER_LENGTH,
+                ((size_t)length < buffer_size - offset ? (size_t)length : buffer_size - offset) -
+                    AERON_ERROR_LOG_HEADER_LENGTH,
                 clientd);
         }
 
-        offset += AERON_ALIGN(length, AERON_ERROR_LOG_RECORD_ALIGNMENT);
+        size_t aligned_length = AERON_ALIGN((size_t)length, AERON_ERROR_LOG_RECORD_ALIGNMENT);
+        if (aligned_length > buffer_size - offset)
+        {
+            break;
+        }
+        offset += aligned_length;
     }
 
     return entries;
