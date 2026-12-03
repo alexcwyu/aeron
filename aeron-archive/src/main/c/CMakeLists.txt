@@ -58,95 +58,106 @@ if (MSVC AND "${CMAKE_SYSTEM_NAME}" MATCHES "Windows")
     set(BUILD_SHARED_LIBS ON)
 endif ()
 
-find_package(Java 17 REQUIRED)
+if (NOT AERON_ARCHIVE_CODEC_DIR OR AERON_TESTS)
+    find_package(Java 17 REQUIRED)
 
-if (NOT DEFINED JAVA_HOME)
-    set(CACHE{JAVA_HOME} TYPE PATH FORCE VALUE $ENV{JAVA_HOME})
-endif ()
+    if (NOT DEFINED JAVA_HOME)
+        set(CACHE{JAVA_HOME} TYPE PATH FORCE VALUE $ENV{JAVA_HOME})
+    endif ()
 
-if (NOT DEFINED BUILD_JAVA_HOME)
-    set(CACHE{BUILD_JAVA_HOME} TYPE PATH FORCE VALUE $ENV{BUILD_JAVA_HOME})
-endif ()
+    if (NOT DEFINED BUILD_JAVA_HOME)
+        set(CACHE{BUILD_JAVA_HOME} TYPE PATH FORCE VALUE $ENV{BUILD_JAVA_HOME})
+    endif ()
 
-if (NOT DEFINED BUILD_JAVA_VERSION)
-    set(CACHE{BUILD_JAVA_VERSION} TYPE STRING FORCE VALUE $ENV{BUILD_JAVA_VERSION})
+    if (NOT DEFINED BUILD_JAVA_VERSION)
+        set(CACHE{BUILD_JAVA_VERSION} TYPE STRING FORCE VALUE $ENV{BUILD_JAVA_VERSION})
+    endif ()
 endif ()
 
 set(CODEC_SCHEMA ${ARCHIVE_CODEC_SCHEMA_DIR}/aeron-archive-codecs.xml)
 set(GENERATED_C_CODECS
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/archiveIdRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/attachSegmentsRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/authConnectRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/booleanType.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/boundedReplayRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/catalogHeader.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/challenge.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/challengeResponse.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/closeSessionRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/connectRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/controlResponse.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/controlResponseCode.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/deleteDetachedSegmentsRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/detachSegmentsRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/extendRecordingRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/extendRecordingRequest2.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/findLastMatchingRecordingRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/keepAliveRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/listRecordingRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/listRecordingSubscriptionsRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/listRecordingsForUriRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/listRecordingsRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/maxRecordedPositionRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/messageHeader.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/migrateSegmentsRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/purgeRecordingRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/purgeSegmentsRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingDescriptor.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingDescriptorHeader.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingPositionRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingProgress.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingSignal.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingSignalEvent.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingStarted.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingState.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingStopped.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/recordingSubscriptionDescriptor.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/replayRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/replayTokenRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/replicateRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/replicateRequest2.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/sourceLocation.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/startPositionRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/startRecordingRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/startRecordingRequest2.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/stopAllReplaysRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/stopPositionRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/stopRecordingByIdentityRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/stopRecordingRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/stopRecordingSubscriptionRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/stopReplayRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/stopReplicationRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/taggedReplicateRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/truncateRecordingRequest.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/varAsciiEncoding.h
-    ${ARCHIVE_CODEC_TARGET_DIR}/aeron_c_archive_client/varDataEncoding.h)
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/archiveIdRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/attachSegmentsRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/authConnectRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/booleanType.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/boundedReplayRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/catalogHeader.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/challenge.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/challengeResponse.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/closeSessionRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/controlResponse.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/controlResponseCode.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/deleteDetachedSegmentsRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/detachSegmentsRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/extendRecordingRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/extendRecordingRequest2.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/findLastMatchingRecordingRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/keepAliveRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/listRecordingRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/listRecordingSubscriptionsRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/listRecordingsForUriRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/listRecordingsRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/maxRecordedPositionRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/messageHeader.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/migrateSegmentsRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/ping.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/purgeRecordingRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/purgeSegmentsRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingDescriptor.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingDescriptorHeader.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingPositionRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingProgress.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingSignal.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingSignalEvent.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingStarted.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingState.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingStopped.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/recordingSubscriptionDescriptor.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/replayRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/replayTokenRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/replicateRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/replicateRequest2.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/sourceLocation.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/startPositionRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/startRecordingRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/startRecordingRequest2.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/stopAllReplaysRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/stopPositionRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/stopRecordingByIdentityRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/stopRecordingRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/stopRecordingSubscriptionRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/stopReplayRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/stopReplicationRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/taggedReplicateRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/truncateRecordingRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/updateChannelRequest.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/varAsciiEncoding.h
+    ${ARCHIVE_C_CODEC_TARGET_DIR}/aeron_archive_client/varDataEncoding.h)
 
-add_custom_command(OUTPUT ${GENERATED_C_CODECS}
-    COMMAND ${CMAKE_COMMAND}
-            -E env
-            JAVA_HOME=${JAVA_HOME}
-            BUILD_JAVA_HOME=${BUILD_JAVA_HOME}
-            BUILD_JAVA_VERSION=${BUILD_JAVA_VERSION}
-            ${GRADLE_WRAPPER}
-            -Dcodec.target.dir=${ARCHIVE_C_CODEC_TARGET_DIR}
-            :aeron-archive:generateCCodecs
-            --no-daemon
-            --console=plain
-            --quiet
-    DEPENDS ${CODEC_SCHEMA} aeron-all-jar
-    WORKING_DIRECTORY ${ARCHIVE_CODEC_WORKING_DIR}
-    COMMENT "Generating C Archive codecs"
-    VERBATIM)
+if (AERON_ARCHIVE_CODEC_DIR)
+    foreach (CODEC IN LISTS GENERATED_C_CODECS)
+        if (NOT EXISTS "${CODEC}")
+            message(FATAL_ERROR "Missing pre-generated archive codec: ${CODEC}")
+        endif ()
+    endforeach ()
+else ()
+    add_custom_command(OUTPUT ${GENERATED_C_CODECS}
+        COMMAND ${CMAKE_COMMAND}
+                -E env
+                JAVA_HOME=${JAVA_HOME}
+                BUILD_JAVA_HOME=${BUILD_JAVA_HOME}
+                BUILD_JAVA_VERSION=${BUILD_JAVA_VERSION}
+                ${GRADLE_WRAPPER}
+                -Dcodec.target.dir=${ARCHIVE_C_CODEC_TARGET_DIR}
+                :aeron-archive:generateCCodecs
+                --no-daemon
+                --console=plain
+                --quiet
+        DEPENDS ${CODEC_SCHEMA} aeron-all-jar
+        WORKING_DIRECTORY ${ARCHIVE_CODEC_WORKING_DIR}
+        COMMENT "Generating C Archive codecs"
+        VERBATIM)
+endif ()
 
 add_custom_target(c_codecs DEPENDS ${GENERATED_C_CODECS})
 
